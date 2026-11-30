@@ -1,4 +1,3 @@
-
 """Execution orchestration with freshness and idempotency checks."""
 
 from __future__ import annotations
@@ -8,14 +7,8 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from sovereign.harness.planning import ExecutionPlan, PlanStatus
-from sovereign.runtime.dispatcher import (
-    ActionContext,
-    ActionDispatcher,
-)
-from sovereign.runtime.reservations import (
-    InMemoryReservationManager,
-    plan_digest,
-)
+from sovereign.runtime.dispatcher import ActionContext, ActionDispatcher
+from sovereign.runtime.reservations import ReservationManager, plan_digest
 
 
 class StateFreshnessGuard(Protocol):
@@ -31,7 +24,7 @@ class StateFreshnessGuard(Protocol):
 class ExecutionRecorder(Protocol):
     """Trusted append-only execution record sink."""
 
-    def record(self, record: "ExecutionRecord") -> None:
+    def record(self, record: ExecutionRecord) -> None:
         ...
 
 
@@ -74,7 +67,7 @@ class ExecutionRuntime:
         self,
         *,
         dispatcher: ActionDispatcher,
-        reservations: InMemoryReservationManager,
+        reservations: ReservationManager,
         freshness_guard: StateFreshnessGuard,
         recorder: ExecutionRecorder,
     ) -> None:
@@ -103,9 +96,15 @@ class ExecutionRuntime:
             if existing is not None:
                 if existing.plan_digest != digest:
                     return RuntimeResult(
-                        False, existing, "idempotency key reused for another plan"
+                        False,
+                        existing,
+                        "idempotency key reused for another plan",
                     )
-                return RuntimeResult(True, existing, "previous execution returned")
+                return RuntimeResult(
+                    True,
+                    existing,
+                    "previous execution returned",
+                )
 
             if plan.status is not PlanStatus.READY_FOR_AUTHORIZATION:
                 return RuntimeResult(False, None, "plan is not executable")
@@ -116,7 +115,9 @@ class ExecutionRuntime:
             )
             if not reservation_check.reserved:
                 return RuntimeResult(
-                    False, None, reservation_check.reason
+                    False,
+                    None,
+                    reservation_check.reason,
                 )
 
             if not self._freshness_guard.is_current(
@@ -135,9 +136,7 @@ class ExecutionRuntime:
                     task_id=plan.task_id,
                     plan_id=plan.plan_id,
                     action_ordinal=action.ordinal,
-                    idempotency_key=(
-                        f"{idempotency_key}:{action.ordinal}"
-                    ),
+                    idempotency_key=f"{idempotency_key}:{action.ordinal}",
                 )
                 result = self._dispatcher.dispatch(action, context)
                 action_results.append(
@@ -188,9 +187,8 @@ class ExecutionRuntime:
                 reason=reason,
             )
 
-            # Record before caching the idempotency result. If recording fails,
-            # the caller receives an exception and must reconcile by action
-            # idempotency keys; this is not a crash-safe transaction.
+            # Recording still occurs after action execution. The durable
+            # reservation ledger does not yet close the dispatch crash window.
             self._recorder.record(record)
             self._completed[key] = record
 
