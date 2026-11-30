@@ -98,6 +98,22 @@ These components should be replaceable without compromising the authority bounda
                               v
                   BOUNDED INTELLIGENCE LAYER
                      (Local Ollama Models)
+                               |
+                OPTIONAL INTELLIGENCE PROVIDERS
+                  (Self-hosted / Configurable)
+                               |
+                     +---------+---------+
+                     |                   |
+                     v                   v
+                MODEL READY        PROVIDER ABSENT
+                     |                   |
+                     v                   v
+              STRUCTURED PROPOSAL   EXPLICIT UNAVAILABLE
+                     |                   |
+                     +---------+---------+
+                               |
+                               v
+                       PROPOSAL VALIDATION
                               |
                               v
                     STRUCTURED PROPOSAL
@@ -154,6 +170,95 @@ Sovereign is designed to support self-hosted language models through [Ollama](ht
 This allows organizations to operate local inference infrastructure rather than making their execution architecture dependent on a proprietary hosted model.
 
 The model provider is an implementation detail of the intelligence layer.
+
+
+## Operational independence and configuration
+
+Sovereign must remain operational without configured intelligence providers or external integrations.
+
+The deterministic execution kernel is the mandatory system foundation. Intelligence providers and external services are optional extensions.
+
+### Core operating requirements
+
+The core engine must be capable of:
+
+- Starting without an LLM provider.
+- Loading its runtime configuration.
+- Discovering and validating installed domain skills.
+- Initializing deterministic planning and execution components.
+- Initializing persistence and recovery components.
+- Running workflows that do not require probabilistic interpretation.
+- Reporting subsystem availability and configuration status.
+
+The absence of provider credentials, endpoints, or locally installed models must not prevent core initialization.
+
+### Optional intelligence providers
+
+Model providers are configured by the operator during deployment or setup.
+
+The repository must not require users to supply provider credentials during installation, contain hard-coded credentials, or assume that a particular inference endpoint is available.
+
+Provider configuration must support:
+
+- User-supplied endpoints.
+- User-supplied credentials where required.
+- Explicit model selection.
+- Provider availability checks.
+- Configuration validation.
+- Clear operational status reporting.
+
+When no provider is configured, model-dependent operations must return an explicit unavailable result.
+
+They must not:
+
+- Crash the core runtime.
+- Silently substitute another model.
+- Fabricate model-generated interpretations.
+- Treat an unavailable provider as a successful operation.
+- Change execution policy to compensate for missing intelligence.
+
+A provider becoming unavailable must not invalidate previously persisted execution records or compromise deterministic recovery.
+
+### Optional external integrations
+
+External integrations must follow a separate configuration and authorization process.
+
+By default, external actions remain disabled until:
+
+1. The relevant integration has been configured.
+2. Required credentials or connection details have been supplied.
+3. The relevant capability has been explicitly registered.
+4. The necessary permissions have been granted.
+5. The operation has passed deterministic validation and authorization.
+
+Missing integrations must produce explicit unavailable or disabled states rather than uncontrolled exceptions.
+
+No external action may be enabled merely because a model, skill, or user request proposes it.
+
+### Configuration ownership
+
+The operator owns provider and integration configuration.
+
+The repository supplies configuration schemas, validation, initialization logic, and documented setup procedures. It must not embed deployment-specific credentials or require a particular provider to operate the core engine.
+
+Secrets must remain outside source-controlled files, skill instructions, model prompts, and execution records.
+
+### Operational modes
+
+Sovereign should distinguish three operational conditions:
+
+| Subsystem | Without configuration | With configuration |
+|---|---|---|
+| Deterministic kernel | Operational | Operational |
+| Persistence | Operational if dependencies are available | Operational |
+| Skills | Load and validate locally | Load and validate locally |
+| Intelligence | Explicitly unavailable | Available subject to provider health |
+| External integrations | Disabled | Available subject to authorization |
+| Deterministic workflows | Operational | Operational |
+| Model-dependent workflows | Explicitly unavailable | Operational subject to validation |
+
+The absence of optional services is a supported operating condition, not an initialization failure.
+
 
 ### Model responsibilities
 
