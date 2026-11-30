@@ -20,3 +20,15 @@ __all__ = [
     "OllamaError",
     "OllamaInterpreter",
 ]
+
+"""Model-provider integrations and bounded interpretation interfaces."""
+
+from sovereign.models.interpreter import (
+    OllamaSkillInterpreter,
+    SkillInterpretationError,
+)
+
+__all__ = [
+    "OllamaSkillInterpreter",
+    "SkillInterpretationError",
+]
