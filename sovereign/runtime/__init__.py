@@ -15,10 +15,17 @@ from sovereign.runtime.execution import (
     RuntimeResult,
     StateFreshnessGuard,
 )
-from sovereign.runtime.persistence import SQLiteExecutionRecorder
+from sovereign.runtime.persistence import (
+    BackendReservationState,
+    BackendReservationStatus,
+    DurableReservationManager,
+    IdempotentResourceBackend,
+    SQLiteExecutionRecorder,
+)
 from sovereign.runtime.reservations import (
     InMemoryReservationManager,
     Reservation,
+    ReservationManager,
     ReservationResult,
     ResourceReservationBackend,
     plan_digest,
@@ -31,11 +38,16 @@ __all__ = [
     "ActionHandler",
     "ActionRegistry",
     "ActionResult",
+    "BackendReservationState",
+    "BackendReservationStatus",
     "DispatchResult",
+    "DurableReservationManager",
     "ExecutionRecord",
     "ExecutionRuntime",
+    "IdempotentResourceBackend",
     "InMemoryReservationManager",
     "Reservation",
+    "ReservationManager",
     "ReservationResult",
     "ResourceReservationBackend",
     "RuntimeResult",
