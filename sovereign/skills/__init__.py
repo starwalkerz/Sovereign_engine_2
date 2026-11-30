@@ -21,6 +21,23 @@ from sovereign.skills.resolver import (
     SkillResolver,
 )
 
+from sovereign.skills.loader import (
+    LoadedSkill,
+    SkillLoadError,
+    SkillLoader,
+)
+
+from sovereign.skills.context import (
+    SkillContext,
+    SkillContextError,
+)
+
+from sovereign.skills.validation import (
+    SkillProposal,
+    SkillProposalError,
+    validate_proposal,
+)
+
 __all__ = [
     "SkillManifest",
     "SkillManifestError",
@@ -30,7 +47,15 @@ __all__ = [
     "SkillResolution",
     "SkillResolutionError",
     "SkillResolver",
+    "LoadedSkill",
+    "SkillLoadError",
+    "SkillLoader",
+    "SkillContext",
+    "SkillContextError",
+    "SkillProposal",
+    "SkillProposalError",
     "load_manifest",
     "parse_frontmatter",
     "validate_manifest",
+    "validate_proposal",
 ]
