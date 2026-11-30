@@ -1,11 +1,11 @@
-"""Versioned SQLite schema for durable runtime persistence."""
+"""Versioned SQLite schema for durable execution records and coordination."""
 
 from __future__ import annotations
 
 import sqlite3
 from datetime import datetime, timezone
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
     (
@@ -60,27 +60,13 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
                 resource_token TEXT,
                 created_at TEXT NOT NULL,
                 expires_at TEXT NOT NULL,
-                status TEXT NOT NULL CHECK (
-                    status IN (
-                        'pending',
-                        'reserved',
-                        'not_reserved',
-                        'consume_pending',
-                        'consumed',
-                        'release_pending',
-                        'released'
-                    )
-                ),
+                status TEXT NOT NULL,
                 last_error TEXT
             )
             """,
             """
             CREATE INDEX idx_reservations_plan_id
             ON reservations (plan_id, created_at)
-            """,
-            """
-            CREATE INDEX idx_reservations_status
-            ON reservations (status, created_at)
             """,
             """
             CREATE TABLE reservation_events (
@@ -101,14 +87,75 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
             """,
         ),
     ),
+    (
+        3,
+        (
+            """
+            CREATE TABLE execution_claims (
+                execution_id TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                plan_digest TEXT NOT NULL,
+                state TEXT NOT NULL CHECK (
+                    state IN (
+                        'claimed',
+                        'running',
+                        'completed',
+                        'failed',
+                        'unknown_outcome'
+                    )
+                ),
+                lease_owner TEXT NOT NULL,
+                lease_token TEXT NOT NULL,
+                lease_expires_at TEXT NOT NULL,
+                fencing_token INTEGER NOT NULL CHECK (fencing_token >= 1),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                result_digest TEXT,
+                failure_code TEXT,
+                PRIMARY KEY (execution_id, idempotency_key)
+            )
+            """,
+            """
+            CREATE INDEX idx_execution_claims_state_expiry
+            ON execution_claims (state, lease_expires_at)
+            """,
+            """
+            CREATE TABLE execution_claim_events (
+                event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                execution_id TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                previous_state TEXT,
+                new_state TEXT NOT NULL,
+                worker_id TEXT NOT NULL,
+                fencing_token INTEGER NOT NULL,
+                occurred_at TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                FOREIGN KEY (execution_id, idempotency_key)
+                    REFERENCES execution_claims(
+                        execution_id,
+                        idempotency_key
+                    )
+                    ON DELETE RESTRICT
+            )
+            """,
+            """
+            CREATE INDEX idx_execution_claim_events_claim
+            ON execution_claim_events (
+                execution_id,
+                idempotency_key,
+                event_id
+            )
+            """,
+        ),
+    ),
 )
 
 
 def apply_schema(connection: sqlite3.Connection) -> None:
     """Apply unapplied migrations atomically.
 
-    Newer database versions are rejected rather than modified by an
-    older application.
+    A database created by a newer version of the application is rejected
+    rather than silently modified by an older runtime.
     """
     connection.execute("BEGIN IMMEDIATE")
 
@@ -144,7 +191,10 @@ def apply_schema(connection: sqlite3.Connection) -> None:
                 INSERT INTO schema_migrations (version, applied_at)
                 VALUES (?, ?)
                 """,
-                (version, datetime.now(timezone.utc).isoformat()),
+                (
+                    version,
+                    datetime.now(timezone.utc).isoformat(),
+                ),
             )
 
         connection.commit()
