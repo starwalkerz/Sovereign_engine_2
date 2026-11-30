@@ -1,5 +1,5 @@
 
-"""Read-only recovery inspection for interrupted execution runs."""
+"""Recovery inspection for interrupted execution runs."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from sovereign.runtime.persistence.execution_journal import (
     SQLiteExecutionJournal,
+    UNCERTAIN_ACTION_STATUSES,
 )
 
 
@@ -32,30 +33,40 @@ class RecoveryRun:
     actions: tuple[RecoveryAction, ...]
     requires_reconciliation: bool
 
+    @property
+    def pending_actions(self) -> tuple[RecoveryAction, ...]:
+        return tuple(
+            action
+            for action in self.actions
+            if action.status == "pending"
+        )
+
+    @property
+    def uncertain_actions(self) -> tuple[RecoveryAction, ...]:
+        return tuple(
+            action
+            for action in self.actions
+            if action.requires_reconciliation
+        )
+
 
 class ExecutionRecovery:
-    """Inspect interrupted executions without performing external actions.
+    """Read-only inspection of interrupted execution runs.
 
-    Recovery inspection is intentionally separate from execution.
-    An interrupted action must be reconciled against its authoritative
-    external system before any further execution is considered.
+    This component never retries or dispatches external operations.
+    Reconciliation must be performed by an authoritative adapter,
+    followed by SQLiteExecutionJournal.reconcile_action_outcome().
     """
-
-    UNCERTAIN_ACTION_STATUSES = frozenset({
-        "running",
-        "outcome_unknown",
-    })
 
     def __init__(self, journal: SQLiteExecutionJournal) -> None:
         self._journal = journal
 
     def inspect(self) -> tuple[RecoveryRun, ...]:
-        """Return a stable snapshot of all unfinished execution runs."""
+        """Return a snapshot of all unfinished execution runs."""
 
-        runs = self._journal.list_unfinished()
         results: list[RecoveryRun] = []
 
-        for run in runs:
+        for run in self._journal.list_unfinished():
             actions = tuple(
                 RecoveryAction(
                     ordinal=action.ordinal,
@@ -63,7 +74,7 @@ class ExecutionRecovery:
                     idempotency_key=action.idempotency_key,
                     status=action.status,
                     requires_reconciliation=(
-                        action.status in self.UNCERTAIN_ACTION_STATUSES
+                        action.status in UNCERTAIN_ACTION_STATUSES
                     ),
                 )
                 for action in run.actions
@@ -93,3 +104,43 @@ class ExecutionRecovery:
             )
 
         return tuple(results)
+
+    def inspect_run(self, run_id: str) -> RecoveryRun | None:
+        """Inspect one execution without changing its state."""
+
+        run = self._journal.get_run(run_id)
+
+        if run is None:
+            return None
+
+        actions = tuple(
+            RecoveryAction(
+                ordinal=action.ordinal,
+                action_type=action.action_type,
+                idempotency_key=action.idempotency_key,
+                status=action.status,
+                requires_reconciliation=(
+                    action.status in UNCERTAIN_ACTION_STATUSES
+                ),
+            )
+            for action in run.actions
+        )
+
+        return RecoveryRun(
+            run_id=run.run_id,
+            execution_id=run.execution_id,
+            idempotency_key=run.idempotency_key,
+            plan_id=run.plan_id,
+            plan_digest=run.plan_digest,
+            reservation_id=run.reservation_id,
+            status=run.status,
+            reason=run.reason,
+            actions=actions,
+            requires_reconciliation=(
+                run.status == "outcome_unknown"
+                or any(
+                    action.requires_reconciliation
+                    for action in actions
+                )
+            ),
+        )
