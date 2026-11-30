@@ -1,4 +1,3 @@
-
 """Deterministic construction and validation of execution plans."""
 
 from __future__ import annotations
@@ -63,11 +62,9 @@ def _collect_requirements(
     actions: tuple[PlannedAction, ...],
 ) -> tuple[CapabilityRequirement, ...]:
     unique: dict[tuple[str, str, str, str], CapabilityRequirement] = {}
-
     for action in actions:
         for requirement in action.required_capabilities:
             unique[requirement.key] = requirement
-
     return tuple(unique[key] for key in sorted(unique))
 
 
@@ -99,7 +96,6 @@ def build_execution_plan(
 
     if len(proposal.actions) > min(skill.max_actions, contract.max_actions):
         violations.append("action count exceeds effective task limit")
-
     if len(proposal.claims) > min(skill.max_claims, contract.max_claims):
         violations.append("claim count exceeds effective task limit")
 
@@ -111,7 +107,6 @@ def build_execution_plan(
 
     for index, action in enumerate(proposal.actions):
         rule = rules.get(action.action_type)
-
         if action.action_type not in skill_actions:
             violations.append(
                 f"actions[{index}] is not declared by the active skill"
@@ -126,7 +121,6 @@ def build_execution_plan(
 
         if rule.requires_evidence and not action.evidence_ids:
             violations.append(f"actions[{index}] requires evidence")
-
         unknown = set(action.evidence_ids) - available_evidence
         if unknown:
             violations.append(
@@ -141,7 +135,6 @@ def build_execution_plan(
             continue
 
         total_payload_bytes += size
-
         if size > rule.max_payload_bytes:
             violations.append(f"actions[{index}] payload exceeds action limit")
 
@@ -160,16 +153,13 @@ def build_execution_plan(
         violations.append("combined action payload exceeds contract limit")
 
     planned_claims: list[PlannedClaim] = []
-
     for index, claim in enumerate(proposal.claims):
         unknown = set(claim.evidence_ids) - available_evidence
-
         if unknown:
             violations.append(
                 f"claims[{index}] references unavailable evidence: "
                 f"{sorted(unknown)}"
             )
-
         if contract.require_evidence_for_claims and not claim.evidence_ids:
             violations.append(f"claims[{index}] requires evidence")
 
@@ -192,7 +182,6 @@ def build_execution_plan(
     required = {item.key for item in requirements}
 
     unexpected_requests = requested - required
-
     if unexpected_requests:
         violations.append(
             "proposal requests capabilities not required by the contract"
