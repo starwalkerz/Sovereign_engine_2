@@ -1,5 +1,5 @@
 
-"""Explicit installation boundary for trusted integration adapters."""
+"""Permission-aware registration of trusted integration handlers."""
 
 from __future__ import annotations
 
@@ -11,10 +11,9 @@ from sovereign.runtime.dispatcher import ActionHandler, ActionRegistry
 
 
 class IntegrationAdapter(Protocol):
-    """Trusted implementation of a declared integration."""
+    """Trusted adapter implementation supplied by the operator."""
 
     def handlers(self) -> Mapping[str, ActionHandler]:
-        """Return handlers keyed by their declared action types."""
         ...
 
 
@@ -23,13 +22,13 @@ def install_integration(
     adapter: IntegrationAdapter,
     registry: ActionRegistry,
 ) -> None:
-    """Register a complete integration before the action registry is sealed.
+    """Install a complete, explicitly declared integration.
 
-    This function does not grant capabilities or establish authorization.
-    The normal task contract and authorization flow remain authoritative.
+    This does not grant authorization. Existing task contracts and
+    authorization checks remain mandatory for every proposed action.
     """
     if registry.sealed:
-        raise RuntimeError("cannot install integration into a sealed registry")
+        raise RuntimeError("cannot install into a sealed action registry")
 
     handlers = adapter.handlers()
     if not isinstance(handlers, Mapping):
@@ -39,18 +38,17 @@ def install_integration(
     actual = set(handlers.keys())
 
     if actual != expected:
-        missing = sorted(expected - actual)
-        unexpected = sorted(actual - expected)
         raise ValueError(
-            f"integration handler mismatch; "
-            f"missing={missing}, unexpected={unexpected}"
+            f"integration handler mismatch: "
+            f"missing={sorted(expected - actual)}, "
+            f"unexpected={sorted(actual - expected)}"
         )
 
     for action_type, handler in handlers.items():
         if not isinstance(action_type, str) or not action_type.strip():
-            raise ValueError("integration action type must be non-empty text")
-        if handler is None or not callable(getattr(handler, "execute", None)):
-            raise TypeError(f"invalid handler for action {action_type!r}")
+            raise ValueError("action type must be non-empty text")
+        if not callable(getattr(handler, "execute", None)):
+            raise TypeError(f"invalid handler for {action_type!r}")
         if registry.resolve(action_type) is not None:
             raise ValueError(f"action handler already registered: {action_type}")
 
