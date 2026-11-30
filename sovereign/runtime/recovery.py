@@ -1,5 +1,5 @@
 
-"""Startup recovery and reconciliation for durable runtime executions."""
+"""Startup recovery and reconciliation for durable executions."""
 
 from __future__ import annotations
 
@@ -7,8 +7,8 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from sovereign.runtime.persistence.execution_journal import (
-    SQLiteExecutionJournal,
     JournalRun,
+    SQLiteExecutionJournal,
 )
 from sovereign.runtime.reservations import ReservationResult
 
@@ -23,7 +23,7 @@ class ActionRecovery:
     ordinal: int
     action_type: str
     previous_status: str
-    status: str
+    resolved: bool
     reason: str
 
 
@@ -48,13 +48,7 @@ class RecoveryReport:
 
 
 class ExecutionRecovery:
-    """Inspect interrupted executions and reconcile their reservations.
-
-    Action execution is deliberately not replayed during recovery.
-
-    Actions whose outcomes are uncertain require an authoritative
-    handler-level reconciliation before the execution can continue.
-    """
+    """Reconcile unfinished executions without blindly replaying actions."""
 
     def __init__(
         self,
@@ -66,99 +60,78 @@ class ExecutionRecovery:
         self._reservations = reservations
 
     def recover(self) -> RecoveryReport:
-        recovered: list[RunRecovery] = []
-
-        for run in self._journal.list_unfinished():
-            recovered.append(self._recover_run(run))
-
-        resolved = sum(item.resolved for item in recovered)
+        runs = tuple(
+            self._recover_run(run)
+            for run in self._journal.list_unfinished()
+        )
+        resolved = sum(run.resolved for run in runs)
 
         return RecoveryReport(
-            inspected=len(recovered),
+            inspected=len(runs),
             resolved=resolved,
-            unresolved=len(recovered) - resolved,
-            runs=tuple(recovered),
+            unresolved=len(runs) - resolved,
+            runs=runs,
         )
 
     def _recover_run(self, run: JournalRun) -> RunRecovery:
         try:
-            reservation_result = self._reservations.reconcile(
+            result = self._reservations.reconcile(
                 run.reservation_id
             )
         except Exception as exc:
-            return RunRecovery(
-                run_id=run.run_id,
-                execution_id=run.execution_id,
-                reservation_id=run.reservation_id,
-                previous_status=run.status,
-                reservation_status="unknown",
-                actions=(),
-                resolved=False,
-                reason=f"Reservation reconciliation failed: "
-                f"{type(exc).__name__}",
+            return self._unresolved(
+                run,
+                "unknown",
+                (),
+                f"Reservation reconciliation failed: {type(exc).__name__}",
             )
 
-        reservation = reservation_result.reservation
+        reservation = result.reservation
         reservation_status = (
             reservation.status if reservation is not None else "unknown"
         )
 
-        actions: list[ActionRecovery] = []
-
-        for action in run.actions:
-            if action.status in ("succeeded", "failed"):
-                status = action.status
-                reason = "Previously recorded terminal outcome."
-            elif action.status == "pending":
-                status = "pending"
-                reason = "Action was not confirmed dispatched."
-            elif action.status in ("running", "outcome_unknown"):
-                status = "outcome_unknown"
-                reason = (
-                    "External outcome requires authoritative "
-                    "handler reconciliation."
-                )
-            else:
-                status = "unknown"
-                reason = "Unrecognized journal action state."
-
-            actions.append(
-                ActionRecovery(
-                    ordinal=action.ordinal,
-                    action_type=action.action_type,
-                    previous_status=action.status,
-                    status=status,
-                    reason=reason,
-                )
+        actions = tuple(
+            ActionRecovery(
+                ordinal=action.ordinal,
+                action_type=action.action_type,
+                previous_status=action.status,
+                resolved=action.status in ("succeeded", "failed"),
+                reason=(
+                    "Terminal outcome already recorded."
+                    if action.status in ("succeeded", "failed")
+                    else "Requires authoritative action-handler reconciliation."
+                ),
             )
+            for action in run.actions
+        )
 
         unresolved_actions = any(
-            action.status not in ("succeeded", "failed")
-            for action in actions
+            not action.resolved for action in actions
         )
 
-        reservation_resolved = (
-            reservation is not None
-            and reservation.status in (
-                "reserved",
-                "consumed",
-                "released",
-                "not_reserved",
-            )
+        reservation_terminal = reservation_status in (
+            "consumed",
+            "released",
+            "not_reserved",
         )
 
-        resolved = reservation_resolved and not unresolved_actions
+        reservation_known = reservation_status == "reserved" or (
+            reservation_terminal
+        )
+
+        resolved = reservation_known and not unresolved_actions
 
         if resolved:
-            reason = "Reservation and action journal are reconciled."
+            reason = "Reservation and all action outcomes are known."
         elif unresolved_actions:
             reason = (
-                "Action outcomes require handler-level reconciliation; "
-                "no actions were replayed."
+                "Action outcomes remain unresolved. "
+                "No automatic redispatch was performed."
             )
         else:
             reason = (
-                "Reservation remains unresolved against backend state."
+                "Reservation backend state remains unresolved."
             )
 
         return RunRecovery(
@@ -167,7 +140,25 @@ class ExecutionRecovery:
             reservation_id=run.reservation_id,
             previous_status=run.status,
             reservation_status=reservation_status,
-            actions=tuple(actions),
+            actions=actions,
             resolved=resolved,
+            reason=reason,
+        )
+
+    @staticmethod
+    def _unresolved(
+        run: JournalRun,
+        reservation_status: str,
+        actions: tuple[ActionRecovery, ...],
+        reason: str,
+    ) -> RunRecovery:
+        return RunRecovery(
+            run_id=run.run_id,
+            execution_id=run.execution_id,
+            reservation_id=run.reservation_id,
+            previous_status=run.status,
+            reservation_status=reservation_status,
+            actions=actions,
+            resolved=False,
             reason=reason,
         )
