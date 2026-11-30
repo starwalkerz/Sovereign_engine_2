@@ -1,0 +1,101 @@
+
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "sovereign-engine"
+version = "0.1.0"
+description = "A deterministic kernel for bounded, pluggable intelligence."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+authors = [
+    { name = "Sovereign Engine Contributors" }
+]
+keywords = [
+    "deterministic",
+    "agent",
+    "llm",
+    "orchestration",
+    "self-hosted",
+    "plugins",
+    "verification"
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries :: Python Modules"
+]
+
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-cov>=5.0",
+    "hypothesis>=6.100",
+    "ruff>=0.5",
+    "mypy>=1.10"
+]
+
+[project.scripts]
+sovereign = "sovereign.cli.main:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["sovereign"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/sovereign",
+    "/tests",
+    "/README.md",
+    "/ARCHITECTURE.md",
+    "/SPECIFICATION.md",
+    "/THREAT_MODEL.md",
+    "/LICENSE"
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = [
+    "-ra",
+    "--strict-markers",
+    "--strict-config"
+]
+
+[tool.coverage.run]
+branch = true
+source = ["sovereign"]
+
+[tool.coverage.report]
+show_missing = true
+fail_under = 90
+
+[tool.ruff]
+line-length = 88
+target-version = "py311"
+
+[tool.ruff.lint]
+select = [
+    "E",
+    "F",
+    "I",
+    "UP",
+    "B",
+    "SIM",
+    "RUF"
+]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unused_configs = true
+disallow_any_generics = true
+no_implicit_reexport = true
