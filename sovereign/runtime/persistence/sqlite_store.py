@@ -1,5 +1,4 @@
-
-"""SQLite-backed durable execution recorder."""
+"""SQLite-backed append-only storage for completed execution records."""
 
 from __future__ import annotations
 
@@ -8,25 +7,17 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
-from sovereign.core.canonical import (
-    canonical_json_bytes,
-    parse_json_strict,
-)
-from sovereign.runtime.execution import (
-    ActionExecution,
-    ExecutionRecord,
-)
+from sovereign.core.canonical import canonical_json_bytes, parse_json_strict
+from sovereign.runtime.execution import ActionExecution, ExecutionRecord
 from sovereign.runtime.persistence.schema import apply_schema
 
 
 class SQLiteExecutionRecorder:
-    """Persist execution records using transactional SQLite writes.
+    """Persist completed execution records in SQLite.
 
-    This adapter implements the ExecutionRecorder protocol.
-
-    It records completed execution outcomes. It does not independently
-    provide durable reservations, external action idempotency, or
-    crash-safe dispatch.
+    This adapter stores completed outcomes. It does not provide durable
+    reservations, pre-dispatch intent logging, external idempotency, or
+    crash-safe exactly-once execution.
     """
 
     def __init__(
@@ -40,16 +31,17 @@ class SQLiteExecutionRecorder:
             or not isinstance(timeout_seconds, (int, float))
             or timeout_seconds <= 0
         ):
-            raise ValueError("timeout_seconds must be positive")
+            raise ValueError("timeout_seconds must be a positive number")
 
         self._lock = threading.RLock()
+        self._closed = False
+
         self._connection = sqlite3.connect(
             str(database),
             timeout=float(timeout_seconds),
             isolation_level=None,
             check_same_thread=False,
         )
-
         self._connection.row_factory = sqlite3.Row
 
         try:
@@ -57,32 +49,39 @@ class SQLiteExecutionRecorder:
             self._connection.execute(
                 f"PRAGMA busy_timeout = {int(timeout_seconds * 1000)}"
             )
-
             self._connection.execute("PRAGMA journal_mode = WAL")
             self._connection.execute("PRAGMA synchronous = FULL")
-
             apply_schema(self._connection)
-
         except BaseException:
             self._connection.close()
+            self._closed = True
             raise
 
-    def record(self, record: ExecutionRecord) -> None:
-        """Atomically persist an execution and all its action results."""
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("execution recorder is closed")
 
-        encoded_outputs = [
-            canonical_json_bytes(action.output).unwrap().decode("utf-8")
-            for action in record.actions
-        ]
+    def record(self, record: ExecutionRecord) -> None:
+        """Append one completed execution record atomically.
+
+        All action outputs are canonicalized before opening the transaction.
+        Invalid output therefore cannot leave a partial execution record.
+        """
+        serialized_actions: list[tuple[str, ActionExecution]] = []
+
+        for action in record.actions:
+            output_bytes = canonical_json_bytes(action.output).unwrap()
+            output_json = output_bytes.decode("utf-8")
+            serialized_actions.append((output_json, action))
 
         recorded_at = datetime.now(timezone.utc).isoformat()
 
         with self._lock:
-            connection = self._connection
-            connection.execute("BEGIN IMMEDIATE")
+            self._ensure_open()
+            self._connection.execute("BEGIN IMMEDIATE")
 
             try:
-                cursor = connection.execute(
+                cursor = self._connection.execute(
                     """
                     INSERT INTO executions (
                         execution_id,
@@ -107,30 +106,23 @@ class SQLiteExecutionRecorder:
                 )
 
                 record_id = cursor.lastrowid
-
                 if record_id is None:
-                    raise RuntimeError(
-                        "SQLite did not return an execution record ID."
-                    )
+                    raise RuntimeError("SQLite did not return a record ID")
 
-                for action, output_json in zip(
-                    record.actions,
-                    encoded_outputs,
-                    strict=True,
-                ):
-                    connection.execute(
-                        """
-                        INSERT INTO execution_actions (
-                            record_id,
-                            ordinal,
-                            action_type,
-                            success,
-                            output_json,
-                            error_code,
-                            error_message
-                        )
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                        """,
+                self._connection.executemany(
+                    """
+                    INSERT INTO execution_actions (
+                        record_id,
+                        ordinal,
+                        action_type,
+                        success,
+                        output_json,
+                        error_code,
+                        error_message
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
                         (
                             record_id,
                             action.ordinal,
@@ -139,13 +131,15 @@ class SQLiteExecutionRecorder:
                             output_json,
                             action.error_code,
                             action.error_message,
-                        ),
-                    )
+                        )
+                        for output_json, action in serialized_actions
+                    ],
+                )
 
-                connection.commit()
+                self._connection.commit()
 
             except BaseException:
-                connection.rollback()
+                self._connection.rollback()
                 raise
 
     def get_latest(
@@ -154,9 +148,13 @@ class SQLiteExecutionRecorder:
         *,
         plan_id: str | None = None,
     ) -> ExecutionRecord | None:
-        """Retrieve the latest persisted record for an execution."""
+        """Return the latest stored record for an execution.
 
+        If plan_id is provided, only records for that plan are considered.
+        """
         with self._lock:
+            self._ensure_open()
+
             if plan_id is None:
                 row = self._connection.execute(
                     """
@@ -195,16 +193,16 @@ class SQLiteExecutionRecorder:
 
             actions = tuple(
                 ActionExecution(
-                    ordinal=int(action["ordinal"]),
-                    action_type=str(action["action_type"]),
-                    success=bool(action["success"]),
+                    ordinal=int(action_row["ordinal"]),
+                    action_type=str(action_row["action_type"]),
+                    success=bool(action_row["success"]),
                     output=parse_json_strict(
-                        str(action["output_json"])
+                        str(action_row["output_json"])
                     ).unwrap(),
-                    error_code=action["error_code"],
-                    error_message=action["error_message"],
+                    error_code=action_row["error_code"],
+                    error_message=action_row["error_message"],
                 )
-                for action in action_rows
+                for action_row in action_rows
             )
 
             return ExecutionRecord(
@@ -218,12 +216,13 @@ class SQLiteExecutionRecorder:
             )
 
     def close(self) -> None:
-        """Close the database connection."""
-
         with self._lock:
-            self._connection.close()
+            if not self._closed:
+                self._connection.close()
+                self._closed = True
 
     def __enter__(self) -> SQLiteExecutionRecorder:
+        self._ensure_open()
         return self
 
     def __exit__(
