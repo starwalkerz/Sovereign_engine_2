@@ -8,7 +8,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from pathlib import Path
-from typing import Protocol
+from typing import Callable, Protocol
 
 from sovereign.harness.planning import ExecutionPlan, PlanStatus
 from sovereign.runtime.reservations import (
@@ -103,7 +103,7 @@ class DurableReservationManager:
         self,
         database: str | Path,
         *,
-        capability_check: callable,
+        capability_check: Callable[[object], bool],
         resource_backend: IdempotentResourceBackend,
         reservation_ttl_seconds: int = 300,
         timeout_seconds: float = 5.0,
