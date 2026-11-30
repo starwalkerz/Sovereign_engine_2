@@ -1,4 +1,4 @@
-"""Atomic in-memory authorization and resource reservations."""
+"""Authorization and resource reservation abstractions."""
 
 from __future__ import annotations
 
@@ -70,12 +70,27 @@ def plan_digest(plan: ExecutionPlan) -> str:
     return f"sha256:{digest}"
 
 
-class ResourceReservationBackend(Protocol):
-    """Trusted resource-accounting adapter.
+@dataclass(frozen=True, slots=True)
+class Reservation:
+    reservation_id: str
+    plan_id: str
+    plan_digest: str
+    resource_token: str | None
+    created_at: str
+    expires_at: str
+    status: str
+    idempotency_key: str = ""
 
-    reserve() must be atomic. It must either reserve the complete request
-    or reserve nothing. The token must identify the reservation.
-    """
+
+@dataclass(frozen=True, slots=True)
+class ReservationResult:
+    reserved: bool
+    reservation: Reservation | None
+    reason: str
+
+
+class ResourceReservationBackend(Protocol):
+    """Initial, non-durable resource backend contract."""
 
     def reserve(self, plan: ExecutionPlan) -> str | None:
         ...
@@ -87,29 +102,30 @@ class ResourceReservationBackend(Protocol):
         ...
 
 
-@dataclass(frozen=True, slots=True)
-class Reservation:
-    reservation_id: str
-    plan_id: str
-    plan_digest: str
-    resource_token: str
-    created_at: str
-    expires_at: str
-    status: str
+class ReservationManager(Protocol):
+    """Interface consumed by the execution coordinator."""
 
+    def validate(
+        self,
+        reservation_id: str,
+        plan: ExecutionPlan,
+        *,
+        now: datetime | None = None,
+    ) -> ReservationResult:
+        ...
 
-@dataclass(frozen=True, slots=True)
-class ReservationResult:
-    reserved: bool
-    reservation: Reservation | None
-    reason: str
+    def consume(self, reservation_id: str) -> ReservationResult:
+        ...
+
+    def release(self, reservation_id: str) -> ReservationResult:
+        ...
 
 
 class InMemoryReservationManager:
-    """Thread-safe reservation manager for the initial runtime.
+    """Thread-safe in-memory reservation manager.
 
-    Capability evaluation is a pure check. Resource reservation is delegated
-    to an atomic backend. This manager does not itself execute actions.
+    This implementation is useful for tests and single-process deployments.
+    It does not survive process restarts.
     """
 
     def __init__(
@@ -124,7 +140,10 @@ class InMemoryReservationManager:
             or not isinstance(reservation_ttl_seconds, int)
             or reservation_ttl_seconds < 1
         ):
-            raise ValueError("reservation_ttl_seconds must be a positive integer")
+            raise ValueError(
+                "reservation_ttl_seconds must be a positive integer"
+            )
+
         self._capability_check = capability_check
         self._resource_backend = resource_backend
         self._ttl = reservation_ttl_seconds
@@ -153,37 +172,44 @@ class InMemoryReservationManager:
                     allowed = self._capability_check(requirement)
                 except Exception:
                     return ReservationResult(
-                        False, None, "capability policy evaluation failed"
+                        False,
+                        None,
+                        "capability policy evaluation failed",
                     )
                 if not allowed:
                     return ReservationResult(
-                        False, None, "required capability denied"
+                        False,
+                        None,
+                        "required capability denied",
                     )
 
             try:
                 resource_token = self._resource_backend.reserve(plan)
             except Exception:
                 return ReservationResult(
-                    False, None, "resource reservation failed"
+                    False,
+                    None,
+                    "resource reservation failed",
                 )
 
             if not resource_token:
                 return ReservationResult(
-                    False, None, "resource budget unavailable"
+                    False,
+                    None,
+                    "resource budget unavailable",
                 )
 
             self._counter += 1
             reservation_id = f"reservation-{self._counter:016d}"
-            expires = current.astimezone(timezone.utc) + timedelta(
-                seconds=self._ttl
-            )
+            created = current.astimezone(timezone.utc)
+            expires = created + timedelta(seconds=self._ttl)
 
             reservation = Reservation(
                 reservation_id=reservation_id,
                 plan_id=plan.plan_id,
                 plan_digest=digest,
                 resource_token=resource_token,
-                created_at=current.astimezone(timezone.utc).isoformat(),
+                created_at=created.isoformat(),
                 expires_at=expires.isoformat(),
                 status="reserved",
             )
@@ -209,22 +235,35 @@ class InMemoryReservationManager:
         with self._lock:
             reservation = self._reservations.get(reservation_id)
             if reservation is None:
-                return ReservationResult(False, None, "reservation not found")
+                return ReservationResult(
+                    False, None, "reservation not found"
+                )
 
             if reservation.status != "reserved":
-                return ReservationResult(False, reservation, "reservation inactive")
+                return ReservationResult(
+                    False, reservation, "reservation inactive"
+                )
 
             if reservation.plan_id != plan.plan_id:
-                return ReservationResult(False, reservation, "plan ID mismatch")
+                return ReservationResult(
+                    False, reservation, "plan ID mismatch"
+                )
             if reservation.plan_digest != plan_digest(plan):
-                return ReservationResult(False, reservation, "plan digest mismatch")
+                return ReservationResult(
+                    False, reservation, "plan digest mismatch"
+                )
 
             expires = datetime.fromisoformat(reservation.expires_at)
             if current.astimezone(timezone.utc) >= expires:
-                self._resource_backend.release(reservation.resource_token)
+                if reservation.resource_token is not None:
+                    self._resource_backend.release(
+                        reservation.resource_token
+                    )
                 expired = replace(reservation, status="expired")
                 self._reservations[reservation_id] = expired
-                return ReservationResult(False, expired, "reservation expired")
+                return ReservationResult(
+                    False, expired, "reservation expired"
+                )
 
             return ReservationResult(True, reservation, "valid")
 
@@ -232,9 +271,17 @@ class InMemoryReservationManager:
         with self._lock:
             reservation = self._reservations.get(reservation_id)
             if reservation is None:
-                return ReservationResult(False, None, "reservation not found")
+                return ReservationResult(
+                    False, None, "reservation not found"
+                )
             if reservation.status != "reserved":
-                return ReservationResult(False, reservation, "reservation inactive")
+                return ReservationResult(
+                    False, reservation, "reservation inactive"
+                )
+            if reservation.resource_token is None:
+                return ReservationResult(
+                    False, reservation, "resource token missing"
+                )
 
             self._resource_backend.consume(reservation.resource_token)
             consumed = replace(reservation, status="consumed")
@@ -245,9 +292,17 @@ class InMemoryReservationManager:
         with self._lock:
             reservation = self._reservations.get(reservation_id)
             if reservation is None:
-                return ReservationResult(False, None, "reservation not found")
+                return ReservationResult(
+                    False, None, "reservation not found"
+                )
             if reservation.status != "reserved":
-                return ReservationResult(False, reservation, "reservation inactive")
+                return ReservationResult(
+                    False, reservation, "reservation inactive"
+                )
+            if reservation.resource_token is None:
+                return ReservationResult(
+                    False, reservation, "resource token missing"
+                )
 
             self._resource_backend.release(reservation.resource_token)
             released = replace(reservation, status="released")
