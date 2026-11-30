@@ -1,5 +1,12 @@
+
 """Durable persistence adapters for Sovereign runtime."""
 
+from sovereign.runtime.persistence.execution_journal import (
+    JournalAction,
+    JournalRun,
+    JournalStartResult,
+    SQLiteExecutionJournal,
+)
 from sovereign.runtime.persistence.reservations import (
     BackendReservationState,
     BackendReservationStatus,
@@ -13,5 +20,9 @@ __all__ = [
     "BackendReservationStatus",
     "DurableReservationManager",
     "IdempotentResourceBackend",
+    "JournalAction",
+    "JournalRun",
+    "JournalStartResult",
+    "SQLiteExecutionJournal",
     "SQLiteExecutionRecorder",
 ]
