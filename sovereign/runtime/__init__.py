@@ -16,6 +16,7 @@ from sovereign.runtime.execution import (
     RuntimeResult,
     StateFreshnessGuard,
 )
+from sovereign.runtime.persistence import SQLiteExecutionRecorder
 from sovereign.runtime.reservations import (
     InMemoryReservationManager,
     Reservation,
@@ -39,6 +40,7 @@ __all__ = [
     "ReservationResult",
     "ResourceReservationBackend",
     "RuntimeResult",
+    "SQLiteExecutionRecorder",
     "StateFreshnessGuard",
     "plan_digest",
 ]
