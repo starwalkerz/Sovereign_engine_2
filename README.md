@@ -616,6 +616,45 @@ Tests should cover both successful operations and failure boundaries, especially
 
 Integration tests should use controlled mocks or test backends. Production external operations must never be invoked accidentally by unit tests.
 
+
+### Provider-independent startup verification
+
+The test suite must explicitly verify that Sovereign can initialize and execute deterministic workflows without an LLM provider or external integrations.
+
+Required verification scenarios:
+
+- Startup with no provider configuration.
+- Startup with missing provider credentials.
+- Startup with an unreachable configured provider.
+- Explicit unavailable results for model-dependent operations.
+- No silent model substitution.
+- Successful deterministic workflows without an LLM.
+- Skill discovery and validation without an LLM.
+- External integrations disabled by default.
+- Rejection of unauthorized external actions.
+- Successful initialization and recovery of persistence components.
+- Clean shutdown when optional subsystems are unavailable.
+
+### Integrated repository verification
+
+A release must not be described as runnable solely because individual modules or persistence components pass isolated tests.
+
+Verification must include:
+
+1. Package imports.
+2. CLI startup.
+3. Core initialization without a provider.
+4. Deterministic workflow execution.
+5. Skill validation.
+6. Model-unavailable behavior.
+7. External integration authorization.
+8. Persistence and recovery.
+9. Complete test suite.
+10. Package build and installation.
+
+Unverified capabilities must be identified explicitly. Documentation must distinguish implemented, tested, and planned functionality.
+
+
 ---
 
 ## Repository structure
