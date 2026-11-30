@@ -1,3 +1,4 @@
+
 """Deterministic construction and validation of execution plans."""
 
 from __future__ import annotations
@@ -54,8 +55,7 @@ class ExecutionPlan:
 
 
 def _payload_size(value: object) -> int:
-    """Return canonical payload size, propagating serialization failures."""
-    return len(canonical_json_bytes(value).unwrap())
+    return len(canonical_json_bytes(value))
 
 
 def _collect_requirements(
@@ -121,6 +121,7 @@ def build_execution_plan(
 
         if rule.requires_evidence and not action.evidence_ids:
             violations.append(f"actions[{index}] requires evidence")
+
         unknown = set(action.evidence_ids) - available_evidence
         if unknown:
             violations.append(
