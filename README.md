@@ -644,6 +644,153 @@ The execution kernel remains the foundation. Intelligence is an extension.
 
 ---
 
+# Sovereign Engine 2 — Usage Guide
+
+## 1. Overview
+
+Sovereign Engine is a deterministic execution framework with a modular, multilingual, model-assisted architecture.
+
+The engine separates:
+- Deterministic execution and state management.
+- Model-based interpretation and planning.
+- Domain-specific skill selection.
+- Authorization and policy enforcement.
+- External service integrations.
+- Durable execution and reservation records.
+
+Self-hosted language models provide interpretation and recommendations. They do not independently authorize operations or control persistent engine state.
+
+## 2. Architecture
+
+The operational sequence is:
+
+1. Receive a user request.
+2. Detect language and interpret the request.
+3. Select an appropriate language model.
+4. Resolve the relevant domain skill.
+5. Produce a structured execution proposal.
+6. Validate the proposal against deterministic policies.
+7. Obtain the required authorization.
+8. Construct and validate an execution plan.
+9. Persist execution intent and idempotency records.
+10. Dispatch authorized actions.
+11. Record action outcomes.
+12. Reconcile uncertain external outcomes.
+13. Finalize execution and reservation records.
+
+## 3. Model Configuration
+
+Configure the available self-hosted models through the engine's model configuration and routing interfaces.
+
+Recommended operating principles:
+
+- Keep model inference separate from authorization.
+- Select models according to language and task requirements.
+- Allow deterministic fallback when inference is unavailable.
+- Treat model output as untrusted input.
+- Never allow a model to bypass policy validation.
+
+Ollama can be used as a local model-serving backend where supported by the configured adapter.
+
+## 4. Domain Skills
+
+Domain skills provide specialized operational instructions.
+
+The intended domains are:
+
+- General customer service.
+- E-commerce.
+- Travel and hotel reservations.
+- Booking and bid inquiries.
+
+Skills should define their capabilities, required information, escalation conditions and permitted operations.
+
+Skill selection does not grant execution privileges.
+
+## 5. Execution and Persistence
+
+Execution records are maintained through SQLite-backed persistence.
+
+The journal tracks:
+
+- Execution identity.
+- Idempotency keys.
+- Plan identity and digest.
+- Reservation identity.
+- Individual action status.
+- Recorded outputs and errors.
+- Execution timestamps.
+
+An interrupted execution must be reconciled before uncertain actions can be considered complete.
+
+SQLite durability does not guarantee exactly-once execution across external systems.
+
+## 6. Reservations
+
+Reservations must be treated as externally confirmed operations.
+
+The engine should distinguish:
+
+- Proposed reservations.
+- Authorized reservations.
+- Submitted reservations.
+- Confirmed reservations.
+- Failed reservations.
+- Reservations requiring reconciliation.
+
+Never report a reservation as confirmed solely because a request was submitted.
+
+## 7. Security
+
+Operational security principles:
+
+- Explicit authorization before external actions.
+- Strict action registry and handler boundaries.
+- Input and payload validation.
+- Idempotency protection.
+- Durable execution journaling.
+- External outcome reconciliation.
+- Controlled error handling and escalation.
+
+Models and domain skills must never override these controls.
+
+## 8. Deployment
+
+Recommended deployment sequence:
+
+1. Install the project in an isolated Python environment.
+2. Install dependencies declared by the project.
+3. Configure the SQLite persistence location.
+4. Configure the model-serving backend.
+5. Register available models and domain skills.
+6. Configure external service adapters.
+7. Configure authorization policies.
+8. Start the engine through its declared application entry point.
+9. Monitor execution and reconciliation records.
+
+Use the repository's declared dependency manager and entry points rather than assuming a particular launch command.
+
+## 9. Operational Readiness
+
+Before production deployment, verify:
+
+- Model backend availability.
+- Skill discovery and loading.
+- Authorization enforcement.
+- Persistence durability.
+- External service idempotency.
+- Interrupted execution reconciliation.
+- Reservation backend reconciliation.
+- Credential and secret management.
+
+The engine should fail closed when authorization, persistence or required external reconciliation is unavailable.
+
+## 10. Design Principle
+
+Sovereign Engine follows one central principle:
+
+**Intelligence may propose. Deterministic infrastructure decides. Authorized execution changes the world.**
+
 ## License
 
 Sovereign Engine is released under the MIT License.
