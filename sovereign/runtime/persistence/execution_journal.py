@@ -34,6 +34,11 @@ FINAL_ACTION_STATUSES = frozenset({
     "failed",
 })
 
+UNCERTAIN_ACTION_STATUSES = frozenset({
+    "running",
+    "outcome_unknown",
+})
+
 
 @dataclass(frozen=True, slots=True)
 class JournalAction:
@@ -72,9 +77,9 @@ class JournalStartResult:
 class SQLiteExecutionJournal:
     """Durably records execution intent before external dispatch.
 
-    A running action found after a process interruption is not assumed
-    to have failed or succeeded. It must be reconciled using the external
-    handler's idempotency contract.
+    An interrupted action is never assumed to have succeeded or failed.
+    Its outcome must be established through an authoritative external
+    reconciliation operation.
 
     SQLite provides durable local state, not distributed exactly-once
     execution.
@@ -190,11 +195,7 @@ class SQLiteExecutionJournal:
         reservation_id: str,
         actions: Sequence[tuple[int, str, str]],
     ) -> JournalStartResult:
-        """Persist a run and all pending action records atomically.
-
-        Each action tuple contains:
-        (ordinal, action_type, action_idempotency_key).
-        """
+        """Persist a run and all pending action records atomically."""
 
         for name, value in (
             ("execution_id", execution_id),
@@ -207,6 +208,13 @@ class SQLiteExecutionJournal:
                 raise ValueError(f"{name} must be non-empty")
 
         normalized = tuple(actions)
+
+        if any(
+            not isinstance(item, tuple) or len(item) != 3
+            for item in normalized
+        ):
+            raise ValueError("each action must be a three-item tuple")
+
         ordinals = [item[0] for item in normalized]
 
         if len(set(ordinals)) != len(ordinals):
@@ -216,8 +224,10 @@ class SQLiteExecutionJournal:
             isinstance(ordinal, bool)
             or not isinstance(ordinal, int)
             or ordinal < 0
-            or not action_type
-            or not action_key
+            or not isinstance(action_type, str)
+            or not action_type.strip()
+            or not isinstance(action_key, str)
+            or not action_key.strip()
             for ordinal, action_type, action_key in normalized
         ):
             raise ValueError("invalid action journal specification")
@@ -235,16 +245,9 @@ class SQLiteExecutionJournal:
                 self._connection.execute(
                     """
                     INSERT OR IGNORE INTO execution_runs (
-                        run_id,
-                        execution_id,
-                        idempotency_key,
-                        plan_id,
-                        plan_digest,
-                        reservation_id,
-                        status,
-                        reason,
-                        created_at,
-                        updated_at
+                        run_id, execution_id, idempotency_key,
+                        plan_id, plan_digest, reservation_id,
+                        status, reason, created_at, updated_at
                     )
                     VALUES (?, ?, ?, ?, ?, ?, 'prepared', '', ?, ?)
                     """,
@@ -303,10 +306,15 @@ class SQLiteExecutionJournal:
                         )
                         for item in existing_actions
                     )
-                    if actual != normalized:
+                    expected = tuple(
+                        sorted(normalized, key=lambda item: item[0])
+                    )
+
+                    if actual != expected:
                         raise ValueError(
                             "existing run has a different action sequence"
                         )
+
                     created = False
                 else:
                     if row["status"] != "prepared":
@@ -317,17 +325,15 @@ class SQLiteExecutionJournal:
                     self._connection.executemany(
                         """
                         INSERT INTO execution_action_runs (
-                            run_id,
-                            ordinal,
-                            action_type,
-                            action_idempotency_key,
-                            status
+                            run_id, ordinal, action_type,
+                            action_idempotency_key, status
                         )
                         VALUES (?, ?, ?, ?, 'pending')
                         """,
                         [
                             (run_id, ordinal, action_type, action_key)
-                            for ordinal, action_type, action_key in normalized
+                            for ordinal, action_type, action_key
+                            in normalized
                         ],
                     )
                     created = True
@@ -382,8 +388,13 @@ class SQLiteExecutionJournal:
                 WHERE run_id = ?
                   AND ordinal = ?
                   AND status = 'pending'
+                  AND EXISTS (
+                      SELECT 1 FROM execution_runs
+                      WHERE execution_runs.run_id = ?
+                        AND execution_runs.status = 'running'
+                  )
                 """,
-                (now, run_id, ordinal),
+                (now, run_id, ordinal, run_id),
             )
 
             if cursor.rowcount != 1:
@@ -416,6 +427,8 @@ class SQLiteExecutionJournal:
         error_code: str | None = None,
         error_message: str | None = None,
     ) -> JournalAction:
+        """Record the normal result of an actively dispatched action."""
+
         if not isinstance(success, bool):
             raise ValueError("success must be a boolean")
 
@@ -476,6 +489,134 @@ class SQLiteExecutionJournal:
 
             return self._action_from_row(row)
 
+    def reconcile_action_outcome(
+        self,
+        run_id: str,
+        ordinal: int,
+        *,
+        success: bool,
+        output: object = None,
+        error_code: str | None = None,
+        error_message: str | None = None,
+    ) -> JournalRun:
+        """Resolve an interrupted action using an authoritative outcome.
+
+        The caller must first query the authoritative external system.
+        An inconclusive lookup must not call this method.
+
+        This method never dispatches or retries an external action.
+        """
+
+        if not isinstance(success, bool):
+            raise ValueError("success must be a boolean")
+
+        output_json = canonical_json_bytes(output).unwrap().decode("utf-8")
+        now = self._now()
+        target_status = "succeeded" if success else "failed"
+
+        with self._lock:
+            self._ensure_open()
+            self._connection.execute("BEGIN IMMEDIATE")
+
+            try:
+                run_row = self._connection.execute(
+                    """
+                    SELECT status
+                    FROM execution_runs
+                    WHERE run_id = ?
+                    """,
+                    (run_id,),
+                ).fetchone()
+
+                if run_row is None:
+                    raise ValueError("execution run not found")
+
+                if run_row["status"] not in {
+                    "running",
+                    "outcome_unknown",
+                }:
+                    raise RuntimeError(
+                        "execution run is not eligible for reconciliation"
+                    )
+
+                cursor = self._connection.execute(
+                    """
+                    UPDATE execution_action_runs
+                    SET status = ?,
+                        output_json = ?,
+                        error_code = ?,
+                        error_message = ?,
+                        completed_at = ?
+                    WHERE run_id = ?
+                      AND ordinal = ?
+                      AND status IN ('running', 'outcome_unknown')
+                    """,
+                    (
+                        target_status,
+                        output_json,
+                        error_code,
+                        error_message,
+                        now,
+                        run_id,
+                        ordinal,
+                    ),
+                )
+
+                if cursor.rowcount != 1:
+                    raise RuntimeError(
+                        "action is not in an uncertain state "
+                        "or has already been reconciled"
+                    )
+
+                unresolved = self._connection.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM execution_action_runs
+                    WHERE run_id = ?
+                      AND status IN ('running', 'outcome_unknown')
+                    """,
+                    (run_id,),
+                ).fetchone()[0]
+
+                if unresolved:
+                    self._connection.execute(
+                        """
+                        UPDATE execution_runs
+                        SET status = 'outcome_unknown',
+                            reason = ?,
+                            updated_at = ?
+                        WHERE run_id = ?
+                        """,
+                        (
+                            "Other actions still require reconciliation.",
+                            now,
+                            run_id,
+                        ),
+                    )
+                else:
+                    self._connection.execute(
+                        """
+                        UPDATE execution_runs
+                        SET status = 'running',
+                            reason = '',
+                            updated_at = ?
+                        WHERE run_id = ?
+                        """,
+                        (now, run_id),
+                    )
+
+                run = self._get_run_locked(run_id)
+
+                if run is None:
+                    raise RuntimeError("execution run disappeared")
+
+                self._connection.commit()
+                return run
+
+            except BaseException:
+                self._connection.rollback()
+                raise
+
     def mark_action_unknown(
         self,
         run_id: str,
@@ -483,6 +624,9 @@ class SQLiteExecutionJournal:
         *,
         reason: str,
     ) -> None:
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("reason must be non-empty")
+
         now = self._now()
 
         with self._lock:
@@ -508,16 +652,24 @@ class SQLiteExecutionJournal:
                         "action cannot be marked outcome_unknown"
                     )
 
-                self._connection.execute(
+                parent = self._connection.execute(
                     """
                     UPDATE execution_runs
                     SET status = 'outcome_unknown',
                         reason = ?,
                         updated_at = ?
                     WHERE run_id = ?
+                      AND status IN ('running', 'outcome_unknown')
                     """,
                     (reason, now, run_id),
                 )
+
+                if parent.rowcount != 1:
+                    raise RuntimeError(
+                        "parent execution is not eligible "
+                        "for outcome reconciliation"
+                    )
+
                 self._connection.commit()
 
             except BaseException:
@@ -571,21 +723,19 @@ class SQLiteExecutionJournal:
                         "execution run cannot enter terminal state"
                     )
 
-                self._connection.commit()
-
                 run = self._get_run_locked(run_id)
+
                 if run is None:
                     raise RuntimeError("execution run not found")
+
+                self._connection.commit()
                 return run
 
             except BaseException:
                 self._connection.rollback()
                 raise
 
-    def get_run(
-        self,
-        run_id: str,
-    ) -> JournalRun | None:
+    def get_run(self, run_id: str) -> JournalRun | None:
         with self._lock:
             self._ensure_open()
             return self._get_run_locked(run_id)
@@ -613,7 +763,8 @@ class SQLiteExecutionJournal:
             return self._get_run_locked(str(row["run_id"]))
 
     def list_unfinished(self) -> tuple[JournalRun, ...]:
-        """Return all runs that require recovery or reconciliation."""
+        """Return runs that require recovery or reconciliation."""
+
         with self._lock:
             self._ensure_open()
             rows = self._connection.execute(
