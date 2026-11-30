@@ -105,6 +105,31 @@ class ReservationResult:
     reason: str
 
 
+class ReservationManager(Protocol):
+    """Execution-facing contract shared by reservation implementations.
+
+    The protocol deliberately excludes reservation creation because the
+    in-memory and durable managers have different creation requirements.
+
+    ExecutionRuntime depends only on these three lifecycle operations.
+    """
+
+    def validate(
+        self,
+        reservation_id: str,
+        plan: ExecutionPlan,
+        *,
+        now: datetime | None = None,
+    ) -> ReservationResult:
+        ...
+
+    def consume(self, reservation_id: str) -> ReservationResult:
+        ...
+
+    def release(self, reservation_id: str) -> ReservationResult:
+        ...
+
+
 class InMemoryReservationManager:
     """Thread-safe reservation manager for the initial runtime.
 
@@ -190,7 +215,6 @@ class InMemoryReservationManager:
                 status="reserved",
             )
             self._reservations[reservation_id] = reservation
-
             return ReservationResult(True, reservation, "reserved")
 
     def get(self, reservation_id: str) -> Reservation | None:
