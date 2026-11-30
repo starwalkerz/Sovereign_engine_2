@@ -1,3 +1,4 @@
+
 """Sovereign deterministic execution runtime."""
 
 from sovereign.runtime.dispatcher import (
@@ -20,12 +21,13 @@ from sovereign.runtime.persistence import (
     BackendReservationStatus,
     DurableReservationManager,
     IdempotentResourceBackend,
+    SQLiteExecutionJournal,
     SQLiteExecutionRecorder,
 )
+from sovereign.runtime.reservation_protocol import ReservationManager
 from sovereign.runtime.reservations import (
     InMemoryReservationManager,
     Reservation,
-    ReservationManager,
     ReservationResult,
     ResourceReservationBackend,
     plan_digest,
@@ -51,6 +53,7 @@ __all__ = [
     "ReservationResult",
     "ResourceReservationBackend",
     "RuntimeResult",
+    "SQLiteExecutionJournal",
     "SQLiteExecutionRecorder",
     "StateFreshnessGuard",
     "plan_digest",
