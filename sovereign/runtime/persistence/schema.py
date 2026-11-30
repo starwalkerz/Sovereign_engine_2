@@ -1,4 +1,3 @@
-
 """Versioned SQLite schema for durable execution records."""
 
 from __future__ import annotations
@@ -43,7 +42,7 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
                 error_message TEXT,
                 PRIMARY KEY (record_id, ordinal),
                 FOREIGN KEY (record_id)
-                    REFERENCES executions (record_id)
+                    REFERENCES executions(record_id)
                     ON DELETE RESTRICT
             )
             """,
@@ -53,8 +52,11 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
 
 
 def apply_schema(connection: sqlite3.Connection) -> None:
-    """Apply pending migrations atomically."""
+    """Apply unapplied migrations atomically.
 
+    A database created by a newer version of the application is rejected
+    rather than silently modified by an older runtime.
+    """
     connection.execute("BEGIN IMMEDIATE")
 
     try:
@@ -68,14 +70,13 @@ def apply_schema(connection: sqlite3.Connection) -> None:
         )
 
         rows = connection.execute(
-            "SELECT version FROM schema_migrations"
+            "SELECT version FROM schema_migrations ORDER BY version"
         ).fetchall()
-
-        applied_versions = {int(row[0]) for row in rows}
+        applied_versions = {int(row["version"]) for row in rows}
 
         if applied_versions and max(applied_versions) > SCHEMA_VERSION:
             raise RuntimeError(
-                "Database schema is newer than this application."
+                "database schema is newer than this application supports"
             )
 
         for version, statements in MIGRATIONS:
