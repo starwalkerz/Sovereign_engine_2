@@ -1,4 +1,3 @@
-
 """Sovereign deterministic execution runtime."""
 
 from sovereign.runtime.dispatcher import (
