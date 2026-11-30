@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Protocol
 
@@ -15,7 +15,6 @@ from sovereign.harness.planning import ExecutionPlan, PlanStatus
 
 def plan_digest(plan: ExecutionPlan) -> str:
     """Return a stable digest for the complete plan envelope."""
-
     payload = {
         "plan_id": plan.plan_id,
         "task_id": plan.task_id,
@@ -66,7 +65,11 @@ def plan_digest(plan: ExecutionPlan) -> str:
         "status": plan.status.value,
         "violations": list(plan.violations),
     }
-    digest = hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+
+    digest = hashlib.sha256(
+        canonical_json_bytes(payload).unwrap()
+    ).hexdigest()
+
     return f"sha256:{digest}"
 
 
@@ -143,6 +146,7 @@ class InMemoryReservationManager:
             return ReservationResult(False, None, "plan is not eligible")
 
         current = now or datetime.now(timezone.utc)
+
         if current.tzinfo is None or current.utcoffset() is None:
             raise ValueError("now must be timezone-aware")
 
@@ -154,27 +158,37 @@ class InMemoryReservationManager:
                     allowed = self._capability_check(requirement)
                 except Exception:
                     return ReservationResult(
-                        False, None, "capability policy evaluation failed"
+                        False,
+                        None,
+                        "capability policy evaluation failed",
                     )
+
                 if not allowed:
                     return ReservationResult(
-                        False, None, "required capability denied"
+                        False,
+                        None,
+                        "required capability denied",
                     )
 
             try:
                 resource_token = self._resource_backend.reserve(plan)
             except Exception:
                 return ReservationResult(
-                    False, None, "resource reservation failed"
+                    False,
+                    None,
+                    "resource reservation failed",
                 )
 
             if not resource_token:
                 return ReservationResult(
-                    False, None, "resource budget unavailable"
+                    False,
+                    None,
+                    "resource budget unavailable",
                 )
 
             self._counter += 1
             reservation_id = f"reservation-{self._counter:016d}"
+
             expires = current.astimezone(timezone.utc) + timedelta(
                 seconds=self._ttl
             )
@@ -188,6 +202,7 @@ class InMemoryReservationManager:
                 expires_at=expires.isoformat(),
                 status="reserved",
             )
+
             self._reservations[reservation_id] = reservation
 
             return ReservationResult(True, reservation, "reserved")
@@ -204,75 +219,115 @@ class InMemoryReservationManager:
         now: datetime | None = None,
     ) -> ReservationResult:
         current = now or datetime.now(timezone.utc)
+
         if current.tzinfo is None or current.utcoffset() is None:
             raise ValueError("now must be timezone-aware")
 
         with self._lock:
             reservation = self._reservations.get(reservation_id)
+
             if reservation is None:
-                return ReservationResult(False, None, "reservation not found")
+                return ReservationResult(
+                    False,
+                    None,
+                    "reservation not found",
+                )
 
             if reservation.status != "reserved":
-                return ReservationResult(False, reservation, "reservation inactive")
+                return ReservationResult(
+                    False,
+                    reservation,
+                    "reservation inactive",
+                )
 
             if reservation.plan_id != plan.plan_id:
-                return ReservationResult(False, reservation, "plan ID mismatch")
+                return ReservationResult(
+                    False,
+                    reservation,
+                    "plan ID mismatch",
+                )
 
             if reservation.plan_digest != plan_digest(plan):
-                return ReservationResult(False, reservation, "plan digest mismatch")
+                return ReservationResult(
+                    False,
+                    reservation,
+                    "plan digest mismatch",
+                )
 
             expires = datetime.fromisoformat(reservation.expires_at)
+
             if current.astimezone(timezone.utc) >= expires:
                 self._resource_backend.release(reservation.resource_token)
-                expired = Reservation(
-                    **{
-                        **reservation.__dict__,
-                        "status": "expired",
-                    }
+
+                expired = replace(
+                    reservation,
+                    status="expired",
                 )
+
                 self._reservations[reservation_id] = expired
-                return ReservationResult(False, expired, "reservation expired")
+
+                return ReservationResult(
+                    False,
+                    expired,
+                    "reservation expired",
+                )
 
             return ReservationResult(True, reservation, "valid")
 
     def consume(self, reservation_id: str) -> ReservationResult:
         with self._lock:
             reservation = self._reservations.get(reservation_id)
+
             if reservation is None:
-                return ReservationResult(False, None, "reservation not found")
+                return ReservationResult(
+                    False,
+                    None,
+                    "reservation not found",
+                )
+
             if reservation.status != "reserved":
-                return ReservationResult(False, reservation, "reservation inactive")
+                return ReservationResult(
+                    False,
+                    reservation,
+                    "reservation inactive",
+                )
 
             self._resource_backend.consume(reservation.resource_token)
-            consumed = Reservation(
-                reservation_id=reservation.reservation_id,
-                plan_id=reservation.plan_id,
-                plan_digest=reservation.plan_digest,
-                resource_token=reservation.resource_token,
-                created_at=reservation.created_at,
-                expires_at=reservation.expires_at,
+
+            consumed = replace(
+                reservation,
                 status="consumed",
             )
+
             self._reservations[reservation_id] = consumed
+
             return ReservationResult(True, consumed, "consumed")
 
     def release(self, reservation_id: str) -> ReservationResult:
         with self._lock:
             reservation = self._reservations.get(reservation_id)
+
             if reservation is None:
-                return ReservationResult(False, None, "reservation not found")
+                return ReservationResult(
+                    False,
+                    None,
+                    "reservation not found",
+                )
+
             if reservation.status != "reserved":
-                return ReservationResult(False, reservation, "reservation inactive")
+                return ReservationResult(
+                    False,
+                    reservation,
+                    "reservation inactive",
+                )
 
             self._resource_backend.release(reservation.resource_token)
-            released = Reservation(
-                reservation_id=reservation.reservation_id,
-                plan_id=reservation.plan_id,
-                plan_digest=reservation.plan_digest,
-                resource_token=reservation.resource_token,
-                created_at=reservation.created_at,
-                expires_at=reservation.expires_at,
+
+            released = replace(
+                reservation,
                 status="released",
             )
+
             self._reservations[reservation_id] = released
+
             return ReservationResult(True, released, "released")
