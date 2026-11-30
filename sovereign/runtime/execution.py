@@ -1,38 +1,36 @@
 
-"""Execution orchestration with durable intent and idempotency checks."""
+"""Execution orchestration with durable journaling and idempotency checks."""
 
 from __future__ import annotations
 
 import threading
 from dataclasses import dataclass
-from typing import Protocol
 
 from sovereign.harness.planning import ExecutionPlan, PlanStatus
 from sovereign.runtime.dispatcher import ActionContext, ActionDispatcher
 from sovereign.runtime.persistence.execution_journal import (
     FINAL_RUN_STATUSES,
-    JournalRun,
     SQLiteExecutionJournal,
 )
 from sovereign.runtime.reservation_protocol import ReservationManager
 from sovereign.runtime.reservations import plan_digest
 
 
-class StateFreshnessGuard(Protocol):
+class StateFreshnessGuard:
     def is_current(
         self,
         execution_id: str,
         expected_revision: int,
         expected_hash: str,
     ) -> bool:
-        ...
+        raise NotImplementedError
 
 
-class ExecutionRecorder(Protocol):
+class ExecutionRecorder:
     """Trusted append-only execution record sink."""
 
     def record(self, record: ExecutionRecord) -> None:
-        ...
+        raise NotImplementedError
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,15 +62,17 @@ class RuntimeResult:
 
 
 class ExecutionRuntime:
-    """Serial execution coordinator.
+    """Single-process execution coordinator.
 
-    When a journal is configured, execution intent and action transitions
-    are persisted before and after dispatch. An action left unresolved by
-    a process interruption is not automatically replayed.
+    When a durable journal is supplied, execution intent and individual
+    action transitions are persisted before and after external dispatch.
 
-    The journal does not make arbitrary external effects exactly-once.
-    Action handlers must implement idempotency or authoritative lookup
-    before an unresolved action can safely be reconciled.
+    An interrupted action is never automatically dispatched again.
+    Recovery must reconcile its outcome using the handler's idempotency
+    contract.
+
+    SQLite provides durable local state, not distributed exactly-once
+    execution.
     """
 
     def __init__(
@@ -93,28 +93,19 @@ class ExecutionRuntime:
         self._completed: dict[str, ExecutionRecord] = {}
 
     @staticmethod
-    def _record_from_journal(run: JournalRun) -> ExecutionRecord:
+    def _record_from_journal(run: object) -> ExecutionRecord:
         actions = tuple(
             ActionExecution(
                 ordinal=action.ordinal,
                 action_type=action.action_type,
                 success=action.status == "succeeded",
                 output=action.output,
-                error_code=(
-                    action.error_code
-                    or (
-                        "ACTION_SKIPPED"
-                        if action.status == "skipped"
-                        else "ACTION_OUTCOME_UNKNOWN"
-                        if action.status == "outcome_unknown"
-                        else None
-                    )
-                ),
+                error_code=action.error_code,
                 error_message=action.error_message,
             )
             for action in run.actions
-            if action.status != "pending"
         )
+
         return ExecutionRecord(
             execution_id=run.execution_id,
             plan_id=run.plan_id,
@@ -125,47 +116,6 @@ class ExecutionRuntime:
             reason=run.reason,
         )
 
-    def _existing_journal_result(
-        self,
-        plan: ExecutionPlan,
-        *,
-        idempotency_key: str,
-        digest: str,
-    ) -> RuntimeResult | None:
-        if self._journal is None:
-            return None
-
-        existing = self._journal.get_by_idempotency_key(
-            plan.execution_id,
-            idempotency_key,
-        )
-        if existing is None:
-            return None
-
-        if existing.plan_digest != digest:
-            return RuntimeResult(
-                False,
-                None,
-                "idempotency key reused for another plan",
-            )
-
-        if existing.status in FINAL_RUN_STATUSES:
-            record = self._record_from_journal(existing)
-            self._completed[
-                f"{plan.execution_id}:{idempotency_key}"
-            ] = record
-            return RuntimeResult(
-                existing.status == "succeeded",
-                record,
-                "previous execution returned",
-            )
-
-        return RuntimeResult(
-            False,
-            self._record_from_journal(existing),
-            "execution requires recovery or outcome reconciliation",
-        )
-
     def execute(
         self,
         plan: ExecutionPlan,
@@ -173,17 +123,18 @@ class ExecutionRuntime:
         *,
         idempotency_key: str,
     ) -> RuntimeResult:
-        if (
-            not isinstance(idempotency_key, str)
-            or not idempotency_key.strip()
-        ):
+        if not isinstance(idempotency_key, str) or not idempotency_key.strip():
             raise ValueError("idempotency_key must be non-empty")
+
+        if len(idempotency_key) > 512:
+            raise ValueError("idempotency_key exceeds 512 characters")
 
         digest = plan_digest(plan)
         key = f"{plan.execution_id}:{idempotency_key}"
 
         with self._lock:
             existing = self._completed.get(key)
+
             if existing is not None:
                 if existing.plan_digest != digest:
                     return RuntimeResult(
@@ -191,19 +142,48 @@ class ExecutionRuntime:
                         existing,
                         "idempotency key reused for another plan",
                     )
+
                 return RuntimeResult(
-                    existing.status == "succeeded",
+                    True,
                     existing,
                     "previous execution returned",
                 )
 
-            journal_result = self._existing_journal_result(
-                plan,
-                idempotency_key=idempotency_key,
-                digest=digest,
-            )
-            if journal_result is not None:
-                return journal_result
+            if self._journal is not None:
+                existing_run = self._journal.get_by_idempotency_key(
+                    plan.execution_id,
+                    idempotency_key,
+                )
+
+                if existing_run is not None:
+                    if (
+                        existing_run.plan_digest != digest
+                        or existing_run.plan_id != plan.plan_id
+                        or existing_run.reservation_id != reservation_id
+                    ):
+                        return RuntimeResult(
+                            False,
+                            None,
+                            "idempotency key reused for another execution",
+                        )
+
+                    if existing_run.status in FINAL_RUN_STATUSES:
+                        record = self._record_from_journal(existing_run)
+                        self._completed[key] = record
+
+                        return RuntimeResult(
+                            record.status == "succeeded",
+                            record,
+                            "previous execution returned",
+                        )
+
+                    if existing_run.status != "prepared":
+                        return RuntimeResult(
+                            False,
+                            None,
+                            "execution requires recovery; automatic "
+                            "redispatch is disabled",
+                        )
 
             if plan.status is not PlanStatus.READY_FOR_AUTHORIZATION:
                 return RuntimeResult(False, None, "plan is not executable")
@@ -212,6 +192,7 @@ class ExecutionRuntime:
                 reservation_id,
                 plan,
             )
+
             if not reservation_check.reserved:
                 return RuntimeResult(
                     False,
@@ -230,30 +211,37 @@ class ExecutionRuntime:
             run_id: str | None = None
 
             if self._journal is not None:
-                started = self._journal.begin_run(
-                    execution_id=plan.execution_id,
-                    idempotency_key=idempotency_key,
-                    plan_id=plan.plan_id,
-                    plan_digest=digest,
-                    reservation_id=reservation_id,
-                    actions=tuple(
-                        (
-                            action.ordinal,
-                            action.action_type,
-                            f"{idempotency_key}:{action.ordinal}",
-                        )
-                        for action in plan.actions
-                    ),
+                action_specs = tuple(
+                    (
+                        action.ordinal,
+                        action.action_type,
+                        f"{idempotency_key}:{action.ordinal}",
+                    )
+                    for action in plan.actions
                 )
 
-                if not started.created:
-                    return RuntimeResult(
-                        False,
-                        self._record_from_journal(started.run),
-                        "existing execution requires recovery or reconciliation",
+                try:
+                    started = self._journal.begin_run(
+                        execution_id=plan.execution_id,
+                        idempotency_key=idempotency_key,
+                        plan_id=plan.plan_id,
+                        plan_digest=digest,
+                        reservation_id=reservation_id,
+                        actions=action_specs,
                     )
+                except (ValueError, RuntimeError) as exc:
+                    return RuntimeResult(False, None, str(exc))
 
                 run_id = started.run.run_id
+
+                if started.run.status != "prepared":
+                    return RuntimeResult(
+                        False,
+                        None,
+                        "execution requires recovery; automatic "
+                        "redispatch is disabled",
+                    )
+
                 self._journal.mark_run_started(run_id)
 
             action_results: list[ActionExecution] = []
@@ -275,9 +263,23 @@ class ExecutionRuntime:
                     idempotency_key=action_key,
                 )
 
-                result = self._dispatcher.dispatch(action, context)
+                try:
+                    result = self._dispatcher.dispatch(action, context)
+                except Exception as exc:
+                    if self._journal is not None and run_id is not None:
+                        self._journal.mark_action_unknown(
+                            run_id,
+                            action.ordinal,
+                            reason=type(exc).__name__,
+                        )
 
-                action_execution = ActionExecution(
+                    return RuntimeResult(
+                        False,
+                        None,
+                        "action outcome unknown; recovery required",
+                    )
+
+                execution = ActionExecution(
                     ordinal=action.ordinal,
                     action_type=action.action_type,
                     success=result.success,
@@ -285,7 +287,8 @@ class ExecutionRuntime:
                     error_code=result.error_code,
                     error_message=result.error_message,
                 )
-                action_results.append(action_execution)
+
+                action_results.append(execution)
 
                 if self._journal is not None and run_id is not None:
                     self._journal.complete_action(
@@ -317,14 +320,8 @@ class ExecutionRuntime:
                 status = "succeeded"
                 reason = "All planned actions completed."
 
-            if self._journal is not None and run_id is not None:
-                self._journal.skip_pending_actions(
-                    run_id,
-                    reason="Execution stopped before this action was dispatched.",
-                )
-
             # Resources are consumed even on partial failure because
-            # earlier actions may have incurred costs or effects.
+            # actions may already have incurred costs or irreversible effects.
             try:
                 consumed = self._reservations.consume(reservation_id)
             except Exception:
