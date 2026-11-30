@@ -66,12 +66,12 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
             )
             """,
             """
-            CREATE INDEX idx_reservations_plan_id
-            ON reservations (plan_id)
+            CREATE INDEX idx_reservations_status
+            ON reservations (status, created_at)
             """,
             """
-            CREATE INDEX idx_reservations_status_expiry
-            ON reservations (status, expires_at)
+            CREATE INDEX idx_reservations_plan_id
+            ON reservations (plan_id, created_at)
             """,
             """
             CREATE TABLE reservation_events (
@@ -89,6 +89,10 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
             """
             CREATE INDEX idx_reservation_events_reservation
             ON reservation_events (reservation_id, event_id)
+            """,
+            """
+            CREATE INDEX idx_reservation_events_occurred
+            ON reservation_events (occurred_at, event_id)
             """,
         ),
     ),
