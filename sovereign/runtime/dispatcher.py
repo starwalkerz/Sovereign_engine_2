@@ -54,8 +54,10 @@ class ActionRegistry:
         with self._lock:
             if self._sealed:
                 raise RuntimeError("action registry is sealed")
+
             if action_type in self._handlers:
                 raise ValueError(f"duplicate action handler: {action_type}")
+
             self._handlers[action_type] = handler
 
     def seal(self) -> None:
@@ -81,9 +83,12 @@ class DispatchResult:
 
 
 class ActionDispatcher:
+    """Dispatch canonical payloads to explicitly registered handlers."""
+
     def __init__(self, registry: ActionRegistry) -> None:
         if not registry.sealed:
             raise ValueError("action registry must be sealed before dispatch")
+
         self._registry = registry
 
     def dispatch(
@@ -92,6 +97,7 @@ class ActionDispatcher:
         context: ActionContext,
     ) -> DispatchResult:
         handler = self._registry.resolve(action.action_type)
+
         if handler is None:
             return DispatchResult(
                 success=False,
@@ -101,8 +107,8 @@ class ActionDispatcher:
 
         try:
             # Re-normalize at the execution boundary. The handler receives
-            # canonical data, not a mutable reference to planner internals.
-            payload = normalize_json(action.payload)
+            # immutable canonical data, not planner-owned mutable references.
+            payload = normalize_json(action.payload).unwrap()
             result = handler.execute(payload, context)
         except Exception as exc:
             return DispatchResult(
@@ -120,14 +126,18 @@ class ActionDispatcher:
 
         if result.success:
             try:
-                output = normalize_json(result.output)
+                output = normalize_json(result.output).unwrap()
             except Exception:
                 return DispatchResult(
                     success=False,
                     error_code="INVALID_HANDLER_OUTPUT",
                     error_message="Handler output is not canonical JSON data.",
                 )
-            return DispatchResult(success=True, output=output)
+
+            return DispatchResult(
+                success=True,
+                output=output,
+            )
 
         return DispatchResult(
             success=False,
