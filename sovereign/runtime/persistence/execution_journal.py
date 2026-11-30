@@ -1,31 +1,38 @@
 
-"""Durable execution intent and per-action dispatch journal."""
+"""Durable execution intent and action journal backed by SQLite."""
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Protocol
+from typing import Sequence
 
-from sovereign.core.canonical import (
-    canonical_json_bytes,
-    parse_json_strict,
-)
-from sovereign.harness.planning import ExecutionPlan
-from sovereign.runtime.reservations import plan_digest
+from sovereign.core.canonical import canonical_json_bytes
 from sovereign.runtime.persistence.schema import apply_schema
 
 
-class IdempotencyConflict(RuntimeError):
-    """Raised when an existing idempotency key identifies another request."""
+FINAL_RUN_STATUSES = frozenset({
+    "succeeded",
+    "failed",
+    "partial_failure",
+    "accounting_failure",
+})
 
+ACTIVE_RUN_STATUSES = frozenset({
+    "prepared",
+    "running",
+    "outcome_unknown",
+})
 
-class InvalidJournalTransition(RuntimeError):
-    """Raised when a requested journal state transition is invalid."""
+FINAL_ACTION_STATUSES = frozenset({
+    "succeeded",
+    "failed",
+})
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,109 +63,22 @@ class JournalRun:
     actions: tuple[JournalAction, ...]
 
 
-class ExecutionJournal(Protocol):
-    """Durable execution journal contract."""
-
-    def create_run(
-        self,
-        plan: ExecutionPlan,
-        reservation_id: str,
-        *,
-        idempotency_key: str,
-    ) -> JournalRun:
-        ...
-
-    def get_by_key(
-        self,
-        execution_id: str,
-        idempotency_key: str,
-    ) -> JournalRun | None:
-        ...
-
-    def mark_action_dispatching(
-        self,
-        run_id: str,
-        ordinal: int,
-    ) -> JournalRun:
-        ...
-
-    def record_action_result(
-        self,
-        run_id: str,
-        ordinal: int,
-        *,
-        success: bool,
-        output: object = None,
-        error_code: str | None = None,
-        error_message: str | None = None,
-    ) -> JournalRun:
-        ...
-
-    def mark_dispatch_unknown(
-        self,
-        run_id: str,
-        ordinal: int,
-        *,
-        reason: str,
-    ) -> JournalRun:
-        ...
-
-    def skip_pending_actions(
-        self,
-        run_id: str,
-        *,
-        reason: str,
-    ) -> JournalRun:
-        ...
-
-    def finish_run(
-        self,
-        run_id: str,
-        *,
-        status: str,
-        reason: str,
-    ) -> JournalRun:
-        ...
+@dataclass(frozen=True, slots=True)
+class JournalStartResult:
+    created: bool
+    run: JournalRun
 
 
 class SQLiteExecutionJournal:
-    """SQLite-backed execution intent and action journal.
+    """Durably records execution intent before external dispatch.
 
-    A dispatch intent is committed before an external action is invoked.
-    A process restart must treat an action left in ``dispatching`` as
-    uncertain. This journal deliberately does not replay such actions.
+    A running action found after a process interruption is not assumed
+    to have failed or succeeded. It must be reconciled using the external
+    handler's idempotency contract.
 
-    Exactly-once external effects require the dispatcher or its handlers
-    to support idempotency and authoritative reconciliation.
+    SQLite provides durable local state, not distributed exactly-once
+    execution.
     """
-
-    TERMINAL_RUN_STATUSES = frozenset(
-        {
-            "succeeded",
-            "failed",
-            "partial_failure",
-            "accounting_failure",
-            "outcome_unknown",
-        }
-    )
-
-    FINALIZABLE_RUN_STATUSES = frozenset(
-        {
-            "succeeded",
-            "failed",
-            "partial_failure",
-            "accounting_failure",
-        }
-    )
-
-    TERMINAL_ACTION_STATUSES = frozenset(
-        {
-            "succeeded",
-            "failed",
-            "skipped",
-            "outcome_unknown",
-        }
-    )
 
     def __init__(
         self,
@@ -202,20 +122,37 @@ class SQLiteExecutionJournal:
             raise RuntimeError("execution journal is closed")
 
     @staticmethod
-    def _timestamp() -> str:
+    def _now() -> str:
         return datetime.now(timezone.utc).isoformat()
 
-    def _get_run_row(self, run_id: str) -> sqlite3.Row | None:
-        return self._connection.execute(
-            """
-            SELECT *
-            FROM execution_runs
-            WHERE run_id = ?
-            """,
+    @staticmethod
+    def _action_from_row(row: sqlite3.Row) -> JournalAction:
+        output_json = row["output_json"]
+        return JournalAction(
+            ordinal=int(row["ordinal"]),
+            action_type=str(row["action_type"]),
+            idempotency_key=str(row["action_idempotency_key"]),
+            status=str(row["status"]),
+            output=(
+                json.loads(output_json)
+                if output_json is not None
+                else None
+            ),
+            error_code=row["error_code"],
+            error_message=row["error_message"],
+            started_at=row["started_at"],
+            completed_at=row["completed_at"],
+        )
+
+    def _get_run_locked(self, run_id: str) -> JournalRun | None:
+        row = self._connection.execute(
+            "SELECT * FROM execution_runs WHERE run_id = ?",
             (run_id,),
         ).fetchone()
 
-    def _run_from_row(self, row: sqlite3.Row) -> JournalRun:
+        if row is None:
+            return None
+
         action_rows = self._connection.execute(
             """
             SELECT *
@@ -223,31 +160,8 @@ class SQLiteExecutionJournal:
             WHERE run_id = ?
             ORDER BY ordinal
             """,
-            (row["run_id"],),
+            (run_id,),
         ).fetchall()
-
-        actions = tuple(
-            JournalAction(
-                ordinal=int(action_row["ordinal"]),
-                action_type=str(action_row["action_type"]),
-                idempotency_key=str(
-                    action_row["action_idempotency_key"]
-                ),
-                status=str(action_row["status"]),
-                output=(
-                    parse_json_strict(
-                        str(action_row["output_json"])
-                    ).unwrap()
-                    if action_row["output_json"] is not None
-                    else None
-                ),
-                error_code=action_row["error_code"],
-                error_message=action_row["error_message"],
-                started_at=action_row["started_at"],
-                completed_at=action_row["completed_at"],
-            )
-            for action_row in action_rows
-        )
 
         return JournalRun(
             run_id=str(row["run_id"]),
@@ -260,98 +174,67 @@ class SQLiteExecutionJournal:
             reason=str(row["reason"]),
             created_at=str(row["created_at"]),
             updated_at=str(row["updated_at"]),
-            actions=actions,
+            actions=tuple(
+                self._action_from_row(item)
+                for item in action_rows
+            ),
         )
 
-    def get_run(self, run_id: str) -> JournalRun | None:
-        with self._lock:
-            self._ensure_open()
-            row = self._get_run_row(run_id)
-            return self._run_from_row(row) if row is not None else None
-
-    def get_by_key(
+    def begin_run(
         self,
+        *,
         execution_id: str,
         idempotency_key: str,
-    ) -> JournalRun | None:
-        with self._lock:
-            self._ensure_open()
-            row = self._connection.execute(
-                """
-                SELECT *
-                FROM execution_runs
-                WHERE execution_id = ? AND idempotency_key = ?
-                """,
-                (execution_id, idempotency_key),
-            ).fetchone()
-
-            return self._run_from_row(row) if row is not None else None
-
-    def create_run(
-        self,
-        plan: ExecutionPlan,
+        plan_id: str,
+        plan_digest: str,
         reservation_id: str,
-        *,
-        idempotency_key: str,
-    ) -> JournalRun:
-        """Create durable intent or return the matching existing run."""
-        if not isinstance(idempotency_key, str) or not idempotency_key.strip():
-            raise ValueError("idempotency_key must be non-empty")
-        if len(idempotency_key) > 512:
-            raise ValueError("idempotency_key exceeds 512 characters")
-        if not isinstance(reservation_id, str) or not reservation_id.strip():
-            raise ValueError("reservation_id must be non-empty")
+        actions: Sequence[tuple[int, str, str]],
+    ) -> JournalStartResult:
+        """Persist a run and all pending action records atomically.
 
-        digest = plan_digest(plan)
-        now = self._timestamp()
-        run_id = str(uuid.uuid4())
+        Each action tuple contains:
+        (ordinal, action_type, action_idempotency_key).
+        """
+
+        for name, value in (
+            ("execution_id", execution_id),
+            ("idempotency_key", idempotency_key),
+            ("plan_id", plan_id),
+            ("plan_digest", plan_digest),
+            ("reservation_id", reservation_id),
+        ):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{name} must be non-empty")
+
+        normalized = tuple(actions)
+        ordinals = [item[0] for item in normalized]
+
+        if len(set(ordinals)) != len(ordinals):
+            raise ValueError("action ordinals must be unique")
+
+        if any(
+            isinstance(ordinal, bool)
+            or not isinstance(ordinal, int)
+            or ordinal < 0
+            or not action_type
+            or not action_key
+            for ordinal, action_type, action_key in normalized
+        ):
+            raise ValueError("invalid action journal specification")
+
+        if len({item[2] for item in normalized}) != len(normalized):
+            raise ValueError("action idempotency keys must be unique")
+
+        now = self._now()
 
         with self._lock:
             self._ensure_open()
             self._connection.execute("BEGIN IMMEDIATE")
 
             try:
-                existing = self._connection.execute(
-                    """
-                    SELECT *
-                    FROM execution_runs
-                    WHERE execution_id = ? AND idempotency_key = ?
-                    """,
-                    (plan.execution_id, idempotency_key),
-                ).fetchone()
-
-                if existing is not None:
-                    if str(existing["plan_digest"]) != digest:
-                        raise IdempotencyConflict(
-                            "idempotency key reused for another plan"
-                        )
-
-                    if str(existing["reservation_id"]) != reservation_id:
-                        raise IdempotencyConflict(
-                            "idempotency key reused with another reservation"
-                        )
-
-                    existing_run = self._run_from_row(existing)
-                    expected_actions = tuple(
-                        (int(action.ordinal), str(action.action_type))
-                        for action in plan.actions
-                    )
-                    persisted_actions = tuple(
-                        (item.ordinal, item.action_type)
-                        for item in existing_run.actions
-                    )
-
-                    if persisted_actions != expected_actions:
-                        raise IdempotencyConflict(
-                            "persisted action sequence differs from plan"
-                        )
-
-                    self._connection.rollback()
-                    return existing_run
-
                 self._connection.execute(
                     """
-                    INSERT INTO execution_runs (
+                    INSERT OR IGNORE INTO execution_runs (
                         run_id,
                         execution_id,
                         idempotency_key,
@@ -366,144 +249,164 @@ class SQLiteExecutionJournal:
                     VALUES (?, ?, ?, ?, ?, ?, 'prepared', '', ?, ?)
                     """,
                     (
-                        run_id,
-                        plan.execution_id,
+                        str(uuid.uuid4()),
+                        execution_id,
                         idempotency_key,
-                        plan.plan_id,
-                        digest,
+                        plan_id,
+                        plan_digest,
                         reservation_id,
                         now,
                         now,
                     ),
                 )
 
-                action_rows = []
-                for action in plan.actions:
-                    action_key = (
-                        f"{plan.execution_id}:"
-                        f"{idempotency_key}:{action.ordinal}"
-                    )
-                    action_rows.append(
-                        (
-                            run_id,
-                            action.ordinal,
-                            action.action_type,
-                            action_key,
-                            "pending",
-                        )
+                row = self._connection.execute(
+                    """
+                    SELECT *
+                    FROM execution_runs
+                    WHERE execution_id = ?
+                      AND idempotency_key = ?
+                    """,
+                    (execution_id, idempotency_key),
+                ).fetchone()
+
+                if row is None:
+                    raise RuntimeError("execution run creation failed")
+
+                if (
+                    row["plan_digest"] != plan_digest
+                    or row["plan_id"] != plan_id
+                    or row["reservation_id"] != reservation_id
+                ):
+                    raise ValueError(
+                        "idempotency key conflicts with an existing run"
                     )
 
-                self._connection.executemany(
+                run_id = str(row["run_id"])
+
+                existing_actions = self._connection.execute(
                     """
-                    INSERT INTO execution_action_runs (
-                        run_id,
-                        ordinal,
-                        action_type,
-                        action_idempotency_key,
-                        status
-                    )
-                    VALUES (?, ?, ?, ?, ?)
+                    SELECT ordinal, action_type, action_idempotency_key
+                    FROM execution_action_runs
+                    WHERE run_id = ?
+                    ORDER BY ordinal
                     """,
-                    action_rows,
-                )
+                    (run_id,),
+                ).fetchall()
+
+                if existing_actions:
+                    actual = tuple(
+                        (
+                            int(item["ordinal"]),
+                            str(item["action_type"]),
+                            str(item["action_idempotency_key"]),
+                        )
+                        for item in existing_actions
+                    )
+                    if actual != normalized:
+                        raise ValueError(
+                            "existing run has a different action sequence"
+                        )
+                    created = False
+                else:
+                    if row["status"] != "prepared":
+                        raise RuntimeError(
+                            "existing run has no action journal"
+                        )
+
+                    self._connection.executemany(
+                        """
+                        INSERT INTO execution_action_runs (
+                            run_id,
+                            ordinal,
+                            action_type,
+                            action_idempotency_key,
+                            status
+                        )
+                        VALUES (?, ?, ?, ?, 'pending')
+                        """,
+                        [
+                            (run_id, ordinal, action_type, action_key)
+                            for ordinal, action_type, action_key in normalized
+                        ],
+                    )
+                    created = True
 
                 self._connection.commit()
+                run = self._get_run_locked(run_id)
+
+                if run is None:
+                    raise RuntimeError("execution run disappeared")
+
+                return JournalStartResult(created, run)
 
             except BaseException:
                 self._connection.rollback()
                 raise
 
-            created = self._get_run_row(run_id)
-            if created is None:
-                raise RuntimeError("created execution run disappeared")
-            return self._run_from_row(created)
-
-    def mark_action_dispatching(
-        self,
-        run_id: str,
-        ordinal: int,
-    ) -> JournalRun:
-        """Persist dispatch intent before the external call."""
-        now = self._timestamp()
+    def mark_run_started(self, run_id: str) -> JournalRun:
+        now = self._now()
 
         with self._lock:
             self._ensure_open()
-            self._connection.execute("BEGIN IMMEDIATE")
+            cursor = self._connection.execute(
+                """
+                UPDATE execution_runs
+                SET status = 'running', updated_at = ?
+                WHERE run_id = ? AND status = 'prepared'
+                """,
+                (now, run_id),
+            )
 
-            try:
-                run = self._get_run_row(run_id)
-                if run is None:
-                    raise KeyError(f"execution run not found: {run_id}")
+            if cursor.rowcount != 1:
+                raise RuntimeError("execution run cannot enter running state")
 
-                if str(run["status"]) not in ("prepared", "running"):
-                    raise InvalidJournalTransition(
-                        f"cannot dispatch action in run state {run['status']}"
-                    )
+            run = self._get_run_locked(run_id)
+            if run is None:
+                raise RuntimeError("execution run not found")
+            return run
 
-                action = self._connection.execute(
-                    """
-                    SELECT *
-                    FROM execution_action_runs
-                    WHERE run_id = ? AND ordinal = ?
-                    """,
-                    (run_id, ordinal),
-                ).fetchone()
+    def mark_action_started(
+        self,
+        run_id: str,
+        ordinal: int,
+    ) -> JournalAction:
+        now = self._now()
 
-                if action is None:
-                    raise KeyError(
-                        f"action ordinal {ordinal} not found in run {run_id}"
-                    )
+        with self._lock:
+            self._ensure_open()
+            cursor = self._connection.execute(
+                """
+                UPDATE execution_action_runs
+                SET status = 'running', started_at = ?
+                WHERE run_id = ?
+                  AND ordinal = ?
+                  AND status = 'pending'
+                """,
+                (now, run_id, ordinal),
+            )
 
-                if str(action["status"]) != "pending":
-                    raise InvalidJournalTransition(
-                        f"action {ordinal} is {action['status']}, not pending"
-                    )
-
-                earlier = self._connection.execute(
-                    """
-                    SELECT ordinal, status
-                    FROM execution_action_runs
-                    WHERE run_id = ? AND ordinal < ?
-                    ORDER BY ordinal
-                    """,
-                    (run_id, ordinal),
-                ).fetchall()
-
-                if any(str(item["status"]) != "succeeded" for item in earlier):
-                    raise InvalidJournalTransition(
-                        "actions must be dispatched sequentially"
-                    )
-
-                self._connection.execute(
-                    """
-                    UPDATE execution_action_runs
-                    SET status = 'dispatching', started_at = ?
-                    WHERE run_id = ? AND ordinal = ? AND status = 'pending'
-                    """,
-                    (now, run_id, ordinal),
+            if cursor.rowcount != 1:
+                raise RuntimeError(
+                    "action cannot enter running state; "
+                    "it may already have been dispatched"
                 )
 
-                self._connection.execute(
-                    """
-                    UPDATE execution_runs
-                    SET status = 'running', updated_at = ?
-                    WHERE run_id = ?
-                    """,
-                    (now, run_id),
-                )
+            row = self._connection.execute(
+                """
+                SELECT *
+                FROM execution_action_runs
+                WHERE run_id = ? AND ordinal = ?
+                """,
+                (run_id, ordinal),
+            ).fetchone()
 
-                self._connection.commit()
+            if row is None:
+                raise RuntimeError("action journal entry not found")
 
-            except BaseException:
-                self._connection.rollback()
-                raise
+            return self._action_from_row(row)
 
-            updated = self._get_run_row(run_id)
-            if updated is None:
-                raise RuntimeError("execution run disappeared")
-            return self._run_from_row(updated)
-
-    def record_action_result(
+    def complete_action(
         self,
         run_id: str,
         ordinal: int,
@@ -512,133 +415,98 @@ class SQLiteExecutionJournal:
         output: object = None,
         error_code: str | None = None,
         error_message: str | None = None,
-    ) -> JournalRun:
-        """Persist the confirmed result of an external action."""
+    ) -> JournalAction:
         if not isinstance(success, bool):
-            raise TypeError("success must be a boolean")
+            raise ValueError("success must be a boolean")
 
         output_json = canonical_json_bytes(output).unwrap().decode("utf-8")
-        new_status = "succeeded" if success else "failed"
-        now = self._timestamp()
+        now = self._now()
+        target_status = "succeeded" if success else "failed"
 
         with self._lock:
             self._ensure_open()
-            self._connection.execute("BEGIN IMMEDIATE")
+            cursor = self._connection.execute(
+                """
+                UPDATE execution_action_runs
+                SET status = ?,
+                    output_json = ?,
+                    error_code = ?,
+                    error_message = ?,
+                    completed_at = ?
+                WHERE run_id = ?
+                  AND ordinal = ?
+                  AND status = 'running'
+                """,
+                (
+                    target_status,
+                    output_json,
+                    error_code,
+                    error_message,
+                    now,
+                    run_id,
+                    ordinal,
+                ),
+            )
 
-            try:
-                run = self._get_run_row(run_id)
-                if run is None:
-                    raise KeyError(f"execution run not found: {run_id}")
-
-                action = self._connection.execute(
-                    """
-                    SELECT status
-                    FROM execution_action_runs
-                    WHERE run_id = ? AND ordinal = ?
-                    """,
-                    (run_id, ordinal),
-                ).fetchone()
-
-                if action is None:
-                    raise KeyError(
-                        f"action ordinal {ordinal} not found in run {run_id}"
-                    )
-
-                if str(action["status"]) != "dispatching":
-                    raise InvalidJournalTransition(
-                        "only a dispatching action can receive a result"
-                    )
-
-                self._connection.execute(
-                    """
-                    UPDATE execution_action_runs
-                    SET status = ?,
-                        output_json = ?,
-                        error_code = ?,
-                        error_message = ?,
-                        completed_at = ?
-                    WHERE run_id = ? AND ordinal = ?
-                    """,
-                    (
-                        new_status,
-                        output_json,
-                        error_code,
-                        error_message,
-                        now,
-                        run_id,
-                        ordinal,
-                    ),
+            if cursor.rowcount != 1:
+                raise RuntimeError(
+                    "action outcome cannot be recorded from current state"
                 )
 
-                self._connection.execute(
-                    """
-                    UPDATE execution_runs
-                    SET updated_at = ?
-                    WHERE run_id = ?
-                    """,
-                    (now, run_id),
-                )
+            self._connection.execute(
+                """
+                UPDATE execution_runs
+                SET updated_at = ?
+                WHERE run_id = ?
+                """,
+                (now, run_id),
+            )
 
-                self._connection.commit()
+            row = self._connection.execute(
+                """
+                SELECT *
+                FROM execution_action_runs
+                WHERE run_id = ? AND ordinal = ?
+                """,
+                (run_id, ordinal),
+            ).fetchone()
 
-            except BaseException:
-                self._connection.rollback()
-                raise
+            if row is None:
+                raise RuntimeError("action journal entry not found")
 
-            updated = self._get_run_row(run_id)
-            if updated is None:
-                raise RuntimeError("execution run disappeared")
-            return self._run_from_row(updated)
+            return self._action_from_row(row)
 
-    def mark_dispatch_unknown(
+    def mark_action_unknown(
         self,
         run_id: str,
         ordinal: int,
         *,
         reason: str,
-    ) -> JournalRun:
-        """Mark an interrupted or uncertain dispatch as non-replayable."""
-        now = self._timestamp()
+    ) -> None:
+        now = self._now()
 
         with self._lock:
             self._ensure_open()
             self._connection.execute("BEGIN IMMEDIATE")
 
             try:
-                run = self._get_run_row(run_id)
-                if run is None:
-                    raise KeyError(f"execution run not found: {run_id}")
-
-                action = self._connection.execute(
-                    """
-                    SELECT status
-                    FROM execution_action_runs
-                    WHERE run_id = ? AND ordinal = ?
-                    """,
-                    (run_id, ordinal),
-                ).fetchone()
-
-                if action is None:
-                    raise KeyError(
-                        f"action ordinal {ordinal} not found in run {run_id}"
-                    )
-
-                if str(action["status"]) != "dispatching":
-                    raise InvalidJournalTransition(
-                        "only a dispatching action can become outcome_unknown"
-                    )
-
-                self._connection.execute(
+                cursor = self._connection.execute(
                     """
                     UPDATE execution_action_runs
                     SET status = 'outcome_unknown',
-                        error_code = 'OUTCOME_UNKNOWN',
                         error_message = ?,
                         completed_at = ?
-                    WHERE run_id = ? AND ordinal = ?
+                    WHERE run_id = ?
+                      AND ordinal = ?
+                      AND status = 'running'
                     """,
                     (reason, now, run_id, ordinal),
                 )
+
+                if cursor.rowcount != 1:
+                    raise RuntimeError(
+                        "action cannot be marked outcome_unknown"
+                    )
 
                 self._connection.execute(
                     """
@@ -650,128 +518,11 @@ class SQLiteExecutionJournal:
                     """,
                     (reason, now, run_id),
                 )
-
                 self._connection.commit()
 
             except BaseException:
                 self._connection.rollback()
                 raise
-
-            updated = self._get_run_row(run_id)
-            if updated is None:
-                raise RuntimeError("execution run disappeared")
-            return self._run_from_row(updated)
-
-    def mark_interrupted_dispatches_unknown(self) -> int:
-        """Mark all persisted in-flight dispatches uncertain.
-
-        Call this during controlled startup recovery, before accepting new
-        execution work. Do not call it concurrently with live dispatch.
-        """
-        now = self._timestamp()
-
-        with self._lock:
-            self._ensure_open()
-            self._connection.execute("BEGIN IMMEDIATE")
-
-            try:
-                rows = self._connection.execute(
-                    """
-                    SELECT run_id, ordinal
-                    FROM execution_action_runs
-                    WHERE status = 'dispatching'
-                    """
-                ).fetchall()
-
-                for row in rows:
-                    self._connection.execute(
-                        """
-                        UPDATE execution_action_runs
-                        SET status = 'outcome_unknown',
-                            error_code = 'OUTCOME_UNKNOWN',
-                            error_message = ?,
-                            completed_at = ?
-                        WHERE run_id = ? AND ordinal = ?
-                        """,
-                        (
-                            "Process restarted while action outcome was unrecorded.",
-                            now,
-                            row["run_id"],
-                            row["ordinal"],
-                        ),
-                    )
-
-                    self._connection.execute(
-                        """
-                        UPDATE execution_runs
-                        SET status = 'outcome_unknown',
-                            reason = ?,
-                            updated_at = ?
-                        WHERE run_id = ?
-                        """,
-                        (
-                            "One or more action outcomes require reconciliation.",
-                            now,
-                            row["run_id"],
-                        ),
-                    )
-
-                self._connection.commit()
-                return len(rows)
-
-            except BaseException:
-                self._connection.rollback()
-                raise
-
-    def skip_pending_actions(
-        self,
-        run_id: str,
-        *,
-        reason: str,
-    ) -> JournalRun:
-        """Mark actions after a failure as deliberately not dispatched."""
-        now = self._timestamp()
-
-        with self._lock:
-            self._ensure_open()
-            self._connection.execute("BEGIN IMMEDIATE")
-
-            try:
-                run = self._get_run_row(run_id)
-                if run is None:
-                    raise KeyError(f"execution run not found: {run_id}")
-
-                self._connection.execute(
-                    """
-                    UPDATE execution_action_runs
-                    SET status = 'skipped',
-                        error_code = 'NOT_DISPATCHED',
-                        error_message = ?,
-                        completed_at = ?
-                    WHERE run_id = ? AND status = 'pending'
-                    """,
-                    (reason, now, run_id),
-                )
-
-                self._connection.execute(
-                    """
-                    UPDATE execution_runs
-                    SET updated_at = ?
-                    WHERE run_id = ?
-                    """,
-                    (now, run_id),
-                )
-
-                self._connection.commit()
-
-            except BaseException:
-                self._connection.rollback()
-                raise
-
-            updated = self._get_run_row(run_id)
-            if updated is None:
-                raise RuntimeError("execution run disappeared")
-            return self._run_from_row(updated)
 
     def finish_run(
         self,
@@ -780,70 +531,111 @@ class SQLiteExecutionJournal:
         status: str,
         reason: str,
     ) -> JournalRun:
-        """Finalize a run only after every action has a known terminal state."""
-        if status not in self.FINALIZABLE_RUN_STATUSES:
-            raise ValueError(f"invalid final execution status: {status}")
+        if status not in FINAL_RUN_STATUSES:
+            raise ValueError("invalid terminal execution status")
 
-        now = self._timestamp()
+        now = self._now()
 
         with self._lock:
             self._ensure_open()
             self._connection.execute("BEGIN IMMEDIATE")
 
             try:
-                run = self._get_run_row(run_id)
-                if run is None:
-                    raise KeyError(f"execution run not found: {run_id}")
-
-                if str(run["status"]) in self.TERMINAL_RUN_STATUSES:
-                    raise InvalidJournalTransition(
-                        f"execution run is already {run['status']}"
-                    )
-
-                actions = self._connection.execute(
+                unfinished = self._connection.execute(
                     """
-                    SELECT status
+                    SELECT COUNT(*)
                     FROM execution_action_runs
                     WHERE run_id = ?
+                      AND status NOT IN ('succeeded', 'failed')
                     """,
                     (run_id,),
-                ).fetchall()
+                ).fetchone()[0]
 
-                if any(
-                    str(action["status"]) not in self.TERMINAL_ACTION_STATUSES
-                    for action in actions
-                ):
-                    raise InvalidJournalTransition(
-                        "cannot finalize while actions remain unresolved"
+                if unfinished:
+                    raise RuntimeError(
+                        "cannot finish run with unresolved actions"
                     )
 
-                if any(
-                    str(action["status"]) == "outcome_unknown"
-                    for action in actions
-                ):
-                    raise InvalidJournalTransition(
-                        "cannot finalize while an action outcome is unknown"
-                    )
-
-                self._connection.execute(
+                cursor = self._connection.execute(
                     """
                     UPDATE execution_runs
                     SET status = ?, reason = ?, updated_at = ?
                     WHERE run_id = ?
+                      AND status IN ('prepared', 'running')
                     """,
                     (status, reason, now, run_id),
                 )
 
+                if cursor.rowcount != 1:
+                    raise RuntimeError(
+                        "execution run cannot enter terminal state"
+                    )
+
                 self._connection.commit()
+
+                run = self._get_run_locked(run_id)
+                if run is None:
+                    raise RuntimeError("execution run not found")
+                return run
 
             except BaseException:
                 self._connection.rollback()
                 raise
 
-            updated = self._get_run_row(run_id)
-            if updated is None:
-                raise RuntimeError("execution run disappeared")
-            return self._run_from_row(updated)
+    def get_run(
+        self,
+        run_id: str,
+    ) -> JournalRun | None:
+        with self._lock:
+            self._ensure_open()
+            return self._get_run_locked(run_id)
+
+    def get_by_idempotency_key(
+        self,
+        execution_id: str,
+        idempotency_key: str,
+    ) -> JournalRun | None:
+        with self._lock:
+            self._ensure_open()
+            row = self._connection.execute(
+                """
+                SELECT run_id
+                FROM execution_runs
+                WHERE execution_id = ?
+                  AND idempotency_key = ?
+                """,
+                (execution_id, idempotency_key),
+            ).fetchone()
+
+            if row is None:
+                return None
+
+            return self._get_run_locked(str(row["run_id"]))
+
+    def list_unfinished(self) -> tuple[JournalRun, ...]:
+        """Return all runs that require recovery or reconciliation."""
+        with self._lock:
+            self._ensure_open()
+            rows = self._connection.execute(
+                """
+                SELECT run_id
+                FROM execution_runs
+                WHERE status IN (
+                    'prepared',
+                    'running',
+                    'outcome_unknown'
+                )
+                ORDER BY created_at, run_id
+                """
+            ).fetchall()
+
+            return tuple(
+                run
+                for row in rows
+                if (
+                    run := self._get_run_locked(str(row["run_id"]))
+                ) is not None
+            )
 
     def close(self) -> None:
         with self._lock:
@@ -855,10 +647,5 @@ class SQLiteExecutionJournal:
         self._ensure_open()
         return self
 
-    def __exit__(
-        self,
-        exc_type: object,
-        exc_value: object,
-        traceback: object,
-    ) -> None:
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
         self.close()
