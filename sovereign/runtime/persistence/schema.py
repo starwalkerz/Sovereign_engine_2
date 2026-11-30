@@ -1,11 +1,12 @@
-"""Versioned SQLite schema for durable execution records and coordination."""
+
+"""Versioned SQLite schema for durable execution records."""
 
 from __future__ import annotations
 
 import sqlite3
 from datetime import datetime, timezone
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 2
 
 MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
     (
@@ -66,7 +67,11 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
             """,
             """
             CREATE INDEX idx_reservations_plan_id
-            ON reservations (plan_id, created_at)
+            ON reservations (plan_id)
+            """,
+            """
+            CREATE INDEX idx_reservations_status_expiry
+            ON reservations (status, expires_at)
             """,
             """
             CREATE TABLE reservation_events (
@@ -84,67 +89,6 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
             """
             CREATE INDEX idx_reservation_events_reservation
             ON reservation_events (reservation_id, event_id)
-            """,
-        ),
-    ),
-    (
-        3,
-        (
-            """
-            CREATE TABLE execution_claims (
-                execution_id TEXT NOT NULL,
-                idempotency_key TEXT NOT NULL,
-                plan_digest TEXT NOT NULL,
-                state TEXT NOT NULL CHECK (
-                    state IN (
-                        'claimed',
-                        'running',
-                        'completed',
-                        'failed',
-                        'unknown_outcome'
-                    )
-                ),
-                lease_owner TEXT NOT NULL,
-                lease_token TEXT NOT NULL,
-                lease_expires_at TEXT NOT NULL,
-                fencing_token INTEGER NOT NULL CHECK (fencing_token >= 1),
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                result_digest TEXT,
-                failure_code TEXT,
-                PRIMARY KEY (execution_id, idempotency_key)
-            )
-            """,
-            """
-            CREATE INDEX idx_execution_claims_state_expiry
-            ON execution_claims (state, lease_expires_at)
-            """,
-            """
-            CREATE TABLE execution_claim_events (
-                event_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                execution_id TEXT NOT NULL,
-                idempotency_key TEXT NOT NULL,
-                previous_state TEXT,
-                new_state TEXT NOT NULL,
-                worker_id TEXT NOT NULL,
-                fencing_token INTEGER NOT NULL,
-                occurred_at TEXT NOT NULL,
-                detail TEXT NOT NULL,
-                FOREIGN KEY (execution_id, idempotency_key)
-                    REFERENCES execution_claims(
-                        execution_id,
-                        idempotency_key
-                    )
-                    ON DELETE RESTRICT
-            )
-            """,
-            """
-            CREATE INDEX idx_execution_claim_events_claim
-            ON execution_claim_events (
-                execution_id,
-                idempotency_key,
-                event_id
-            )
             """,
         ),
     ),
