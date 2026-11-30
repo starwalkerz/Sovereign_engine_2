@@ -9,8 +9,8 @@ from enum import StrEnum
 from sovereign.core.canonical import canonical_json_bytes
 from sovereign.harness.context import ContextInput, SkillInput, TaskInput
 from sovereign.harness.contracts import CapabilityRequirement, TaskContract
-from sovereign.harness.output import Interpretation, ProposedAction, ProposedClaim
-from sovereign.harness.validation import validate_interpretation    
+from sovereign.harness.output import Interpretation
+from sovereign.harness.validation import validate_interpretation
 
 
 class PlanStatus(StrEnum):
@@ -55,16 +55,19 @@ class ExecutionPlan:
 
 
 def _payload_size(value: object) -> int:
-    return len(canonical_json_bytes(value))
+    """Return canonical payload size, propagating serialization failures."""
+    return len(canonical_json_bytes(value).unwrap())
 
 
 def _collect_requirements(
     actions: tuple[PlannedAction, ...],
 ) -> tuple[CapabilityRequirement, ...]:
     unique: dict[tuple[str, str, str, str], CapabilityRequirement] = {}
+
     for action in actions:
         for requirement in action.required_capabilities:
             unique[requirement.key] = requirement
+
     return tuple(unique[key] for key in sorted(unique))
 
 
@@ -87,7 +90,7 @@ def build_execution_plan(
     skill_actions = set(skill.allowed_action_types)
     available_evidence = set(context.evidence_ids)
 
-        harness_report = validate_interpretation(
+    harness_report = validate_interpretation(
         proposal,
         skill,
         context,
@@ -138,6 +141,7 @@ def build_execution_plan(
             continue
 
         total_payload_bytes += size
+
         if size > rule.max_payload_bytes:
             violations.append(f"actions[{index}] payload exceeds action limit")
 
@@ -156,8 +160,10 @@ def build_execution_plan(
         violations.append("combined action payload exceeds contract limit")
 
     planned_claims: list[PlannedClaim] = []
+
     for index, claim in enumerate(proposal.claims):
         unknown = set(claim.evidence_ids) - available_evidence
+
         if unknown:
             violations.append(
                 f"claims[{index}] references unavailable evidence: "
@@ -186,6 +192,7 @@ def build_execution_plan(
     required = {item.key for item in requirements}
 
     unexpected_requests = requested - required
+
     if unexpected_requests:
         violations.append(
             "proposal requests capabilities not required by the contract"
