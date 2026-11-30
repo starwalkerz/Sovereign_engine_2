@@ -1,195 +1,656 @@
-
 # Sovereign Engine
 
-**A deterministic execution kernel for bounded, pluggable intelligence.**
+**A deterministic execution engine with bounded, self-hosted intelligence.**
 
-Version 0.1.0-alpha
+Sovereign Engine is a Python framework for building autonomous business workflows without surrendering application state, permissions, or execution authority to a language model.
 
-Sovereign Engine separates model reasoning from execution authority.
+Its central design principle is simple:
 
-Models can interpret, analyze and propose actions. The runtime
-validates plans, evaluates capabilities, reserves resources,
-checks state freshness and coordinates execution through
-registered handlers.
+> Intelligence may interpret a request and propose an action. The deterministic runtime decides whether that action is valid, authorized, executable, and complete.
 
-The objective is a self-hostable execution foundation with
-explicit governance and durable state.
+The system combines a deterministic execution kernel with pluggable intelligence, domain skills, structured planning, controlled integrations, and persistent execution records.
 
-## Design principles
+The objective is not to build another autonomous agent that delegates its authority to an LLM. It is to build an execution system in which probabilistic intelligence operates within explicit, verifiable boundaries.
 
-- Deterministic execution decisions.
-- Replaceable self-hosted reasoning models.
-- Explicit authorization and capability boundaries.
-- Immutable execution plans.
-- Durable execution journaling.
-- Idempotency-aware external integrations.
-- SQLite-backed persistence.
-- Explicit failure and recovery states.
-- No mandatory paid APIs or external runtime services.
+---
+
+## Core principles
+
+### 1. Deterministic authority
+
+The execution kernel owns:
+
+- Application state and state transitions.
+- Action registration and resolution.
+- Permission and capability enforcement.
+- Input and output validation.
+- Execution plans and their lifecycle.
+- Reservation and idempotency controls.
+- Persistence and execution records.
+- Final execution outcomes.
+
+A model cannot directly modify these components or independently declare an operation successful.
+
+### 2. Bounded intelligence
+
+Language models are interpreters, not state authorities.
+
+A model can:
+
+- Interpret natural-language requests.
+- Extract structured information.
+- Identify user intent.
+- Resolve linguistic ambiguity.
+- Apply domain-specific instructions.
+- Propose a structured action.
+- Generate customer-facing language.
+
+A model cannot independently:
+
+- Execute a transaction.
+- Change application state.
+- Grant permissions.
+- Bypass policy.
+- Confirm an external booking.
+- Invent an execution result.
+- Override the deterministic runtime.
+
+This separation allows intelligence providers to be replaced without redesigning the execution kernel.
+
+### 3. Explicit capabilities
+
+External operations are exposed through registered capabilities and controlled handlers.
+
+The model proposes an action identifier and arguments. The runtime resolves the action against its registered capabilities, validates the proposal, checks authorization, and controls execution.
+
+An instruction in a skill or a model-generated response never constitutes permission to execute an operation.
+
+### 4. Replaceable components
+
+Sovereign is designed around independent subsystems:
+
+- Execution and planning.
+- Intelligence providers.
+- Domain skills.
+- Language handling.
+- Persistence.
+- External integrations.
+- Evaluation and verification.
+
+These components should be replaceable without compromising the authority boundaries of the kernel.
+
+---
 
 ## Architecture
 
-    Model / Reasoning Layer
-              |
-              v
-         Plan Proposal
-              |
-              v
-       Plan Validation
-              |
-              v
-         Authorization
-              |
-              v
-      Resource Reservation
-              |
-              v
-       State Freshness
-              |
-              v
-      Durable Execution
-              |
-              v
-       Action Dispatcher
-              |
-              v
-      External Integrations
-              |
-              v
-      Execution Journal
+```text
+                    USER / EXTERNAL REQUEST
+                              |
+                              v
+                    INPUT NORMALIZATION
+                              |
+                              v
+                    LANGUAGE RESOLUTION
+                              |
+                              v
+                     DOMAIN SKILL RESOLUTION
+                              |
+                              v
+                  BOUNDED INTELLIGENCE LAYER
+                     (Local Ollama Models)
+                              |
+                              v
+                    STRUCTURED PROPOSAL
+                              |
+                              v
+                  PROPOSAL VALIDATION
+                              |
+                              v
+                 DETERMINISTIC PLANNER
+                              |
+                              v
+                POLICY / CAPABILITY CHECKS
+                              |
+                              v
+                  EXECUTION DISPATCHER
+                              |
+                  +-----------+-----------+
+                  |                       |
+                  v                       v
+            EXTERNAL HANDLERS        PERSISTENCE
+                  |                       |
+                  v                       v
+             RESULT VALIDATION     EXECUTION JOURNAL
+                  |                       |
+                  +-----------+-----------+
+                              |
+                              v
+                    DETERMINISTIC OUTCOME
+```
 
-The model does not own execution authority.
+The intelligence layer is replaceable. The deterministic execution boundary is not.
 
-See [ARCHITECTURE.md](ARCHITECTURE.md).
+### Architectural layers
 
-## Requirements
+| Layer | Responsibility |
+|---|---|
+| Input | Receive and preserve the original request |
+| Language | Normalize text and resolve language |
+| Skills | Supply domain-specific instructions |
+| Intelligence | Interpret requests and propose structured actions |
+| Validation | Reject malformed or unauthorized proposals |
+| Planning | Construct and validate execution plans |
+| Policy | Enforce capabilities and execution constraints |
+| Dispatcher | Resolve and execute authorized actions |
+| Persistence | Record execution state and support recovery |
+| Evaluation | Measure model and workflow performance |
 
-- Python 3.11 or later.
-- SQLite support through Python's standard library.
-- Optional development dependencies for testing and linting.
+---
 
-The core package has no mandatory third-party runtime
-dependencies.
+## Intelligence providers
+
+Sovereign is designed to support self-hosted language models through [Ollama](https://ollama.com/).
+
+This allows organizations to operate local inference infrastructure rather than making their execution architecture dependent on a proprietary hosted model.
+
+The model provider is an implementation detail of the intelligence layer.
+
+### Model responsibilities
+
+Models may be selected according to:
+
+- Language capability.
+- Task-specific evaluation.
+- Structured-output reliability.
+- Context requirements.
+- Inference latency.
+- Memory consumption.
+- Hardware availability.
+
+The system should not assume that one model is optimal for every language or domain.
+
+A larger model is not automatically a better operational model. Selection should be based on measured performance against the application's own evaluation datasets.
+
+### Model routing
+
+The intended routing architecture evaluates models by language and task.
+
+For example:
+
+| Task | Evaluation dimension |
+|---|---|
+| Customer-service interpretation | Intent and request understanding |
+| E-commerce assistance | Product and order information extraction |
+| Travel reservations | Date, location and guest extraction |
+| Booking and bid inquiries | Commercial requirements and structured inquiry extraction |
+| Translation | Semantic preservation and terminology |
+| Response generation | Accuracy, clarity and language quality |
+
+Model-generated proposals must pass the same deterministic validation and authorization process regardless of the model selected.
+
+---
+
+## Multilingual architecture
+
+Language handling is independent of domain logic and model-provider implementation.
+
+Initial supported languages:
+
+| Language | Identifier |
+|---|---|
+| Finnish | `fi-FI` |
+| Swedish | `sv-SE` |
+| English | `en` |
+| Kiswahili | `sw` |
+
+The language subsystem is designed around several principles:
+
+- Preserve the original user input.
+- Use Unicode NFC normalization for a separate normalized representation.
+- Avoid destructive compatibility normalization.
+- Resolve explicit user language preferences before probabilistic detection.
+- Avoid guessing when language detection confidence is insufficient.
+- Preserve names, addresses, identifiers and reference numbers.
+- Keep translation separate from interpretation and execution.
+- Evaluate model capability independently for each language and task.
+
+Language detection is not an authorization mechanism. Language selection cannot change execution permissions or domain policy.
+
+Additional languages can be introduced through the language metadata and evaluation infrastructure without changing the execution kernel.
+
+---
+
+## Domain skills
+
+Skills provide domain-specific instructions and interpretation context.
+
+The intended skill format follows the [Agent Skills convention](https://github.com/janestreet/agent_skills), using a `SKILL.md` file with YAML frontmatter and domain instructions.
+
+A skill describes how the intelligence layer should interpret a particular category of request. It does not grant execution permissions.
+
+### Initial domain catalogue
+
+| Domain | Skill identifier | Purpose |
+|---|---|---|
+| General customer service | `general-customer-service` | General inquiries, support requests and customer communication |
+| E-commerce | `ecommerce-assistance` | Product, order, delivery and return-related requests |
+| Travel and hotel reservations | `travel-hotel-reservations` | Accommodation, travel and reservation workflows |
+| Booking and bid inquiries | `booking-and-bid-inquiries` | Commercial inquiries, booking requests and bid-related information |
+
+### Skill structure
+
+A skill package can contain:
+
+```text
+skills/
+└── general-customer-service/
+    ├── SKILL.md
+    └── references/
+```
+
+The manifest provides machine-readable metadata. The instruction file provides domain-specific interpretation guidance.
+
+The skill subsystem is intended to provide:
+
+- Manifest parsing and validation.
+- Skill discovery and registration.
+- Explicit skill resolution.
+- Controlled instruction loading.
+- Bounded context construction.
+- Structured proposal validation.
+
+The runtime remains responsible for deciding whether any proposed action is permitted.
+
+---
+
+## Execution and planning
+
+Sovereign separates interpretation from execution.
+
+A natural-language request is not an execution plan. A model-generated action is not an authorized operation.
+
+The intended lifecycle is:
+
+1. Receive the request.
+2. Resolve the relevant language and domain.
+3. Load the applicable skill.
+4. Obtain a structured proposal from the intelligence layer.
+5. Validate the proposal against the expected schema.
+6. Construct an execution plan.
+7. Check capabilities and authorization.
+8. Dispatch permitted operations.
+9. Validate handler results.
+10. Persist the outcome.
+
+The planner and dispatcher are deterministic components. They do not delegate their authority to the intelligence provider.
+
+### Execution invariants
+
+The architecture is intended to enforce:
+
+- Exact action resolution.
+- Validated payloads.
+- Controlled handler invocation.
+- Validated handler results.
+- Explicit failure states.
+- No model-controlled state transitions.
+- No implicit permission escalation.
+- No false claims of successful external execution.
+
+A successful interpretation is not a successful execution. A successful dispatch is not necessarily confirmation from an external service. The runtime must preserve these distinctions.
+
+---
+
+## Persistence and reliability
+
+Persistent execution records are important for workflows involving reservations, orders, bookings and other operations with external consequences.
+
+The persistence architecture is intended to support:
+
+- Durable execution records.
+- Plan identity and digest binding.
+- Idempotency controls.
+- Reservation lifecycle tracking.
+- Backend reconciliation.
+- Recovery after process interruption.
+- Explicit handling of uncertain external outcomes.
+
+### Reservations and idempotency
+
+Reservation operations require particular care.
+
+A reservation record and an external booking are not the same thing. A local database transaction cannot guarantee that an external provider completed an operation exactly once.
+
+Sovereign therefore treats external execution and reconciliation as separate concerns.
+
+The system should distinguish between:
+
+- Proposed.
+- Planned.
+- Pending.
+- Reserved.
+- Executed.
+- Confirmed.
+- Failed.
+- Unknown or awaiting reconciliation.
+
+The exact lifecycle is determined by the relevant runtime contract and external backend.
+
+**Important reliability boundary:** durable records, idempotency keys and reconciliation improve recovery and reduce duplicate operations. They do not independently establish universal exactly-once execution across external systems.
+
+---
+
+## External integrations
+
+External services should be accessed through explicit adapters and registered capabilities.
+
+Examples include:
+
+- E-commerce platforms.
+- Booking and reservation providers.
+- Hotel and travel systems.
+- Customer relationship management systems.
+- Business inquiry and bid-management platforms.
+- Payment and order-management services.
+
+The integration layer should expose narrow operations with explicit input and output contracts.
+
+An external provider's response must be validated before the runtime treats it as an authoritative result.
+
+A model cannot manufacture an external confirmation.
+
+---
+
+## Security model
+
+Sovereign follows a deny-by-default approach to execution authority.
+
+### Trust boundaries
+
+| Component | Trust level |
+|---|---|
+| Deterministic kernel | Execution authority |
+| Registered capability definitions | Application-controlled |
+| Policy and validation | Execution gate |
+| Persistence layer | Authoritative for recorded local state |
+| External service responses | Untrusted until validated |
+| Language model output | Untrusted proposal |
+| User-provided content | Untrusted input |
+| Skill instructions | Domain guidance, not permissions |
+
+### Security requirements
+
+- Validate all model-generated structured output.
+- Treat prompt content as untrusted.
+- Keep secrets outside prompts and skill instructions.
+- Restrict external operations to registered handlers.
+- Apply authorization independently of model output.
+- Avoid exposing unrestricted filesystem, database or network access to models.
+- Preserve auditability of execution decisions.
+- Reject malformed, unexpected or unauthorized proposals.
+- Keep policy enforcement outside probabilistic inference.
+
+The model should never become the source of truth for application state.
+
+---
+
+## Technology
+
+| Component | Technology |
+|---|---|
+| Runtime | Python 3.11+ |
+| Packaging | Hatchling |
+| Intelligence backend | Ollama-compatible local models |
+| Structured data | JSON and validated Python types |
+| Persistence | SQLite-backed components |
+| Testing | pytest |
+| Static analysis | Ruff and mypy |
+
+The core package is designed to keep mandatory runtime dependencies minimal. Optional integrations and extensions may introduce their own dependencies.
+
+---
 
 ## Installation
 
 Clone the repository:
 
-    git clone https://github.com/starwalkerz/Sovereign_engine_2.git
-    cd Sovereign_engine_2
+```bash
+git clone https://github.com/starwalkerz/Sovereign_engine_2.git
+cd Sovereign_engine_2
+```
 
 Create a virtual environment:
 
-    python -m venv .venv
+```bash
+python -m venv .venv
+```
 
-Activate it:
+Activate it.
 
 Linux/macOS:
 
-    source .venv/bin/activate
+```bash
+source .venv/bin/activate
+```
 
 Windows PowerShell:
 
-    .venv\Scripts\Activate.ps1
+```powershell
+.venv\Scripts\Activate.ps1
+```
 
-Install:
+Install the package:
 
-    pip install -e ".[dev]"
+```bash
+python -m pip install --upgrade pip
+python -m pip install -e .
+```
 
-## Development
+For development and testing:
 
-Run tests:
+```bash
+python -m pip install pytest ruff mypy
+```
 
-    pytest
+Install additional dependencies only when required by the relevant optional subsystem.
 
-Run linting:
+---
 
-    ruff check .
+## Local model setup
+
+Install [Ollama](https://ollama.com/) and start the local service.
+
+Pull a model appropriate for the available hardware:
+
+```bash
+ollama pull qwen3.5:9b
+```
+
+Larger model variants can be evaluated where memory and inference capacity permit.
+
+The model catalogue is a candidate list, not an assertion that every candidate is installed or qualified for production use.
+
+Model availability, licensing and language performance should be checked before deployment.
+
+---
+
+## Testing
+
+Run the test suite:
+
+```bash
+python -m pytest
+```
+
+Run static analysis:
+
+```bash
+ruff check .
+```
 
 Run type checking:
 
-    mypy sovereign
+```bash
+mypy sovereign
+```
 
-Build the distribution:
+The project targets a high test-coverage standard. Coverage thresholds should be enforced by the repository's test configuration and CI pipeline rather than inferred from the presence of test files.
 
-    python -m build
+Tests should cover both successful operations and failure boundaries, especially:
 
-These commands depend on the corresponding development tools
-being installed.
+- Invalid plans.
+- Unauthorized capabilities.
+- Malformed model proposals.
+- Handler exceptions.
+- Persistence failures.
+- Duplicate requests.
+- Reservation reconciliation.
+- Language ambiguity.
+- Invalid skill metadata.
+- Unexpected external responses.
 
-## Execution model
+Integration tests should use controlled mocks or test backends. Production external operations must never be invoked accidentally by unit tests.
 
-The runtime follows a bounded execution sequence:
+---
 
-1. Receive an execution plan.
-2. Validate its structure and status.
-3. Evaluate capability requirements.
-4. Validate the resource reservation.
-5. Check expected state freshness.
-6. Persist execution intent.
-7. Dispatch actions through registered handlers.
-8. Persist individual action outcomes.
-9. Reconcile resource consumption.
-10. Record the final execution result.
+## Repository structure
 
-Failed validation prevents dispatch.
+The intended package organization is:
 
-An uncertain external outcome is never automatically treated
-as success.
+```text
+Sovereign_engine_2/
+│
+├── sovereign/
+│   ├── harness/
+│   │   └── planning/
+│   │
+│   ├── runtime/
+│   │   ├── dispatcher.py
+│   │   ├── reservations.py
+│   │   └── persistence/
+│   │
+│   ├── skills/
+│   │   ├── manifest.py
+│   │   ├── registry.py
+│   │   ├── resolver.py
+│   │   ├── loader.py
+│   │   ├── context.py
+│   │   └── validation.py
+│   │
+│   ├── languages/
+│   │   ├── metadata.py
+│   │   ├── normalization.py
+│   │   ├── detection.py
+│   │   ├── profiles.py
+│   │   ├── terminology.py
+│   │   └── evaluation.py
+│   │
+│   ├── models/
+│   │   ├── interpreter.py
+│   │   └── ollama/
+│   │       ├── client.py
+│   │       ├── catalog.py
+│   │       └── router.py
+│   │
+│   └── domains/
+│
+├── tests/
+│   ├── unit/
+│   ├── languages/
+│   ├── models/
+│   └── skills/
+│
+├── pyproject.toml
+├── LICENSE
+└── README.md
+```
 
-## Persistence and recovery
+This describes the target organization; individual modules and integrations remain subject to repository integration and verification.
 
-SQLite stores execution runs, action outcomes and reservation
-transitions.
+---
 
-The execution journal persists intent before dispatch.
+## Development roadmap
 
-The reservation manager persists state transitions before
-external backend operations.
+The project is being developed in stages.
 
-Recovery reconciles pending reservations through authoritative
-backend lookup.
+### Stage 1 — Deterministic execution foundation
 
-Uncertain action outcomes require handler-level reconciliation.
-They are not blindly replayed.
+- Planning and execution contracts.
+- Dispatcher and capability resolution.
+- Validation and controlled outcomes.
+- Persistence and execution records.
+- Reservation and idempotency boundaries.
 
-SQLite provides local durability, not distributed
-exactly-once execution.
+### Stage 2 — Skill infrastructure
 
-## Integrations
+- Agent Skills-compatible manifests.
+- Skill registry and resolver.
+- Instruction loading.
+- Context construction.
+- Structured proposal validation.
 
-The engine is designed around replaceable interfaces for:
+### Stage 3 — Multilingual infrastructure
 
-- Model adapters.
-- Planning components.
-- Action handlers.
-- Capability evaluators.
-- Resource backends.
-- State freshness guards.
-- Execution record sinks.
+- Finnish, Swedish, English and Kiswahili.
+- Unicode-safe normalization.
+- Language resolution and preference handling.
+- Terminology management.
+- Evaluation datasets and language-specific capability profiles.
 
-External integrations must implement the relevant contracts
-and idempotency guarantees.
+### Stage 4 — Local intelligence
 
-## Documentation
+- Ollama client.
+- Model catalogue.
+- Model capability registry.
+- Evaluation-based routing.
+- Bounded skill interpreter.
+- Structured-output validation.
 
-- [Architecture](ARCHITECTURE.md)
-- [Specification](SPECIFICATION.md)
-- [Threat Model](THREAT_MODEL.md)
+### Stage 5 — Business domain workflows
 
-## Alpha status
+- General customer service.
+- E-commerce assistance.
+- Travel and hotel reservations.
+- Booking and bid inquiries.
 
-Sovereign Engine is an early development alpha.
+### Stage 6 — Reliability and production hardening
 
-The initial objective is a functional, extensible execution
-kernel rather than a fully hardened production platform.
+- Dispatcher integration verification.
+- Persistent execution recovery.
+- External backend reconciliation.
+- Security and adversarial testing.
+- CI enforcement.
+- Performance and multilingual evaluation.
 
-The alpha does not claim distributed consensus, universal
-exactly-once execution, high availability or unrestricted
-autonomous operation.
+---
 
-External integrations require independent testing.
+## Design philosophy
+
+Sovereign is not intended to maximize the autonomy of a language model.
+
+It is intended to maximize the reliability of a system that uses language models.
+
+There is an important architectural distinction between a system that asks an AI to perform an operation and a system that uses AI to interpret a request before a controlled execution engine decides what can happen.
+
+The first makes the model part of the authority structure.
+
+The second makes the model a replaceable intelligence component.
+
+Sovereign adopts the second approach.
+
+This means that the system can benefit from increasingly capable open-weight models without allowing improvements in probabilistic inference to weaken deterministic guarantees.
+
+The execution kernel remains the foundation. Intelligence is an extension.
+
+---
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+Sovereign Engine is released under the MIT License.
+
+See [LICENSE](LICENSE) for the full license text.
+
+---
+
+**Repository:** [starwalkerz/Sovereign_engine_2](https://github.com/starwalkerz/Sovereign_engine_2)
+
