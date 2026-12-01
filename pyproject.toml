@@ -48,6 +48,7 @@ dev = [
 ]
 
 [project.scripts]
+sovereign = "sovereign.cli.main:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["sovereign"]
